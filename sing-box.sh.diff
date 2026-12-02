@@ -1,0 +1,779 @@
+--- sing-box.sh.bak (原版，含 nginx)
++++ sing-box.sh (现版，无 nginx)
+@@ -3,7 +3,8 @@
+ # =========================
+ # 老王sing-box四合一安装脚本
+ # vless-version-reality|vmess-ws-tls(tunnel)|hysteria2|tuic5|[可额外添加Anytls，socks5，ss2022等协议] 
+-# 最后更新时间: 2026.11.25[添加一键设置jetpac esim免流节点]
++# 最后更新时间: 2026.12.02[去掉 nginx 依赖，订阅改由脚本内置轻量 HTTP 服务提供]
++# 订阅地址: http://IP:订阅端口/随机路径（端口与路径保存在 /etc/sing-box/sub.conf）
+ # =========================
+ 
+ export LANG=en_US.UTF-8
+@@ -26,6 +27,8 @@
+ work_dir="/etc/sing-box"
+ conf_dir="${work_dir}/conf"
+ client_dir="${work_dir}/url.txt"
++sub_svc="${server_name}-sub"
++sub_conf_file="${work_dir}/sub.conf"
+ export vless_port=${PORT:-$(shuf -i 1000-65000 -n 1)}
+ export CFIP=${CFIP:-'cdns.doon.eu.org'} 
+ export ARGO_PORT=${ARGO_PORT:-'8001'} 
+@@ -39,19 +42,41 @@
+     command -v "$1" >/dev/null 2>&1
+ }
+ 
+-# 检查服务状态通用函数
++# 服务名 -> 服务程序路径（用于判断服务是否已安装）
++service_file_for() {
++    case "$1" in
++        "${server_name}") echo "${work_dir}/${server_name}" ;;
++        argo)             echo "${work_dir}/argo" ;;
++        "${sub_svc}")     echo "${work_dir}/sub-server" ;;
++        *)                echo "" ;;
++    esac
++}
++
++# 检查服务状态通用函数（输出纯文本状态，便于 $(...) 捕获后比较）
+ check_service() {
+     local service_name=$1
+     local service_file=$2
+     
+-    [[ ! -f "${service_file}" ]] && { red "not installed"; return 2; }
++    [ -z "$service_file" ] && service_file=$(service_file_for "$service_name")
++    if [ -n "$service_file" ] && [ ! -f "$service_file" ]; then
++        echo "not installed"
++        return 2
++    fi
+         
+     if command_exists apk; then
+-        rc-service "${service_name}" status | grep -q "started" && green "running" || yellow "not running"
++        if rc-service "${service_name}" status 2>/dev/null | grep -q "started"; then
++            echo "running"
++        else
++            echo "not running"
++        fi
+     else
+-        systemctl is-active "${service_name}" | grep -q "^active$" && green "running" || yellow "not running"
+-    fi
+-    return $?
++        if systemctl is-active "${service_name}" 2>/dev/null | grep -q "^active$"; then
++            echo "running"
++        else
++            echo "not running"
++        fi
++    fi
++    return 0
+ }
+ 
+ # 检查sing-box状态
+@@ -64,10 +89,9 @@
+     check_service "argo" "${work_dir}/argo"
+ }
+ 
+-# 检查nginx状态
+-check_nginx() {
+-    command_exists nginx || { red "not installed"; return 2; }
+-    check_service "nginx" "$(command -v nginx)"
++# 检查订阅服务状态（脚本内置 HTTP 服务，替代 nginx）
++check_subsvc() {
++    check_service "${sub_svc}" "${work_dir}/sub-server"
+ }
+ 
+ # 根据系统类型安装、卸载依赖
+@@ -241,7 +265,7 @@
+     # rm -rf "${work_dir}/${server_name}.tar.gz" "${work_dir}/sing-box-${latest_version}-linux-${ARCH}"
+     chown root:root ${work_dir} && chmod +x ${work_dir}/${server_name} ${work_dir}/argo ${work_dir}/qrencode
+ 
+-    nginx_port=$(($vless_port + 1))
++    sub_port=$(($vless_port + 1))
+     tuic_port=$(($vless_port + 2))
+     hy2_port=$(($vless_port + 3))
+     uuid=$(cat /proc/sys/kernel/random/uuid)
+@@ -250,7 +274,10 @@
+     private_key=$(echo "${output}" | awk '/PrivateKey:/ {print $2}')
+     public_key=$(echo "${output}" | awk '/PublicKey:/ {print $2}')
+ 
+-    allow_port $vless_port/tcp $nginx_port/tcp $tuic_port/udp $hy2_port/udp > /dev/null 2>&1
++    allow_port $vless_port/tcp $sub_port/tcp $tuic_port/udp $hy2_port/udp > /dev/null 2>&1
++
++    # 订阅服务端口与随机路径（替代原 nginx 方案，落盘便于管理菜单读取）
++    write_sub_conf "$sub_port" "$password"
+ 
+     openssl ecparam -genkey -name prime256v1 -out "${work_dir}/private.key"
+     openssl req -new -x509 -days 3650 -key "${work_dir}/private.key" -out "${work_dir}/cert.pem" -subj "/CN=bing.com"
+@@ -578,99 +605,316 @@
+     yellow "\n温馨提醒:"
+     yellow "如果节点里的ip是ipv6的，可在 修改节点配置 菜单切换ipv4后重新订阅节点\n"
+     red "如果hysteria2或tuic不通，请尝试将节点里的 "跳过证书验证" 设置为 "true" 或切换内核\n"
+-    green "V2rayN,Shadowrocket,Nekobox,Loon,Karing,Sterisand订阅链接：${purple}http://${server_ip}:${nginx_port}/${password}${re}\n"
+-    $work_dir/qrencode "http://${server_ip}:${nginx_port}/${password}"
++    green "V2rayN,Shadowrocket,Nekobox,Loon,Karing,Sterisand订阅链接：${purple}http://${server_ip}:${sub_port}/${password}${re}\n"
++    $work_dir/qrencode "http://${server_ip}:${sub_port}/${password}"
+     yellow "\n=========================================================================================="
+-    green "\n\nClash,Mihomo系列订阅链接：${purple}https://sublink.eooce.com/clash?config=http://${server_ip}:${nginx_port}/${password}${re}\n"
+-    $work_dir/qrencode "https://sublink.eooce.com/clash?config=http://${server_ip}:${nginx_port}/${password}"
++    green "\n\nClash,Mihomo系列订阅链接：${purple}https://sublink.eooce.com/clash?config=http://${server_ip}:${sub_port}/${password}${re}\n"
++    $work_dir/qrencode "https://sublink.eooce.com/clash?config=http://${server_ip}:${sub_port}/${password}"
+     yellow "\n=========================================================================================="
+-    green "\n\nSing-box订阅链接：${purple}https://sublink.eooce.com/singbox?config=http://${server_ip}:${nginx_port}/${password}${re}\n"
+-    $work_dir/qrencode "https://sublink.eooce.com/singbox?config=http://${server_ip}:${nginx_port}/${password}"
++    green "\n\nSing-box订阅链接：${purple}https://sublink.eooce.com/singbox?config=http://${server_ip}:${sub_port}/${password}${re}\n"
++    $work_dir/qrencode "https://sublink.eooce.com/singbox?config=http://${server_ip}:${sub_port}/${password}"
+     yellow "\n=========================================================================================="
+-    green "\n\nSurge订阅链接：${purple}https://sublink.eooce.com/surge?config=http://${server_ip}:${nginx_port}/${password}${re}\n"
+-    $work_dir/qrencode "https://sublink.eooce.com/surge?config=http://${server_ip}:${nginx_port}/${password}"
++    green "\n\nSurge订阅链接：${purple}https://sublink.eooce.com/surge?config=http://${server_ip}:${sub_port}/${password}${re}\n"
++    $work_dir/qrencode "https://sublink.eooce.com/surge?config=http://${server_ip}:${sub_port}/${password}"
+     yellow "\n==========================================================================================\n"
+ }
+ 
+-# nginx订阅配置
+-add_nginx_conf() {
+-    if ! command_exists nginx; then
+-        red "nginx未安装,无法配置订阅服务"
++# =========================
++# 订阅服务：脚本内置轻量 HTTP 服务（彻底去掉 nginx 依赖）
++#   1) 订阅文件 sub.txt 由内置服务直接输出，不再依赖 nginx 静态目录/反代
++#   2) 订阅端口与随机路径保存在 sub.conf，管理菜单据此换端口、换路径
++#   3) 运行环境优先 python3/python2，无 python 时回退 busybox httpd
++# =========================
++
++# 读取订阅端口
++get_sub_port() {
++    [ -f "${sub_conf_file}" ] && sed -n 's/^SUB_PORT=//p' "${sub_conf_file}" | head -1
++}
++
++# 读取订阅路径（随机密钥）
++get_sub_path() {
++    [ -f "${sub_conf_file}" ] && sed -n 's/^SUB_PATH=//p' "${sub_conf_file}" | head -1
++}
++
++# 写入订阅端口与路径
++write_sub_conf() {
++    local port="$1"
++    local path="$2"
++    if [ -z "$port" ]; then
++        red "订阅端口为空，无法写入订阅配置"
+         return 1
++    fi
++    [ -z "$path" ] && path=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
++    mkdir -p "${work_dir}"
++    cat > "${sub_conf_file}" << EOF
++SUB_PORT=${port}
++SUB_PATH=${path}
++EOF
++    chmod 644 "${sub_conf_file}"
++}
++
++# 保证订阅配置存在；旧版 nginx 安装的端口/路径会自动迁移过来
++ensure_sub_conf() {
++    local port path
++    local legacy="/etc/nginx/conf.d/sing-box.conf"
++    port=$(get_sub_port)
++    path=$(get_sub_path)
++    if [ -z "$port" ] || [ -z "$path" ]; then
++        if [ -f "$legacy" ]; then
++            [ -z "$path" ] && path=$(grep -o 'location = /[^ ]*' "$legacy" | head -1 | sed 's|.*/||')
++            [ -z "$port" ] && port=$(grep -oE 'listen [0-9]+;' "$legacy" | head -1 | tr -dc '0-9')
++        fi
++        [ -z "$port" ] && port="${sub_port:-$((${vless_port:-10000} + 1))}"
++        [ -z "$path" ] && path="${password:-$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)}"
++        write_sub_conf "$port" "$path"
++    fi
++}
++
++# 生成订阅服务端程序（python2/python3 通用：只输出 /<SUB_PATH>，其余一律 404）
++write_sub_server_py() {
++    cat > "${work_dir}/sub-server.py" << 'PYEOF'
++#!/usr/bin/env python
++# -*- coding: utf-8 -*-
++# sing-box 订阅服务：仅对外提供 /<SUB_PATH> 一个静态路径，其余请求全部 404
++# 不依赖第三方库，兼容 python2 / python3
++import io
++import socket
++import sys
++
++try:
++    from http.server import BaseHTTPRequestHandler, HTTPServer
++except ImportError:  # python2
++    from BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
++
++CONF_FILE = '/etc/sing-box/sub.conf'
++SUB_FILE = '/etc/sing-box/sub.txt'
++
++
++def conf_get(key, default=''):
++    try:
++        with io.open(CONF_FILE, 'r') as fp:
++            for raw in fp:
++                line = raw.strip()
++                if not line or line.startswith('#') or '=' not in line:
++                    continue
++                k, v = line.split('=', 1)
++                if k.strip() == key:
++                    return v.strip()
++    except IOError:
++        pass
++    return default
++
++
++class Handler(BaseHTTPRequestHandler):
++    server_version = 'subd'
++    protocol_version = 'HTTP/1.0'
++
++    def log_message(self, fmt, *args):
++        pass
++
++    def _reply(self, code, body=b''):
++        self.send_response(code)
++        self.send_header('Content-Type', 'text/plain; charset=utf-8')
++        self.send_header('Content-Length', str(len(body)))
++        self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
++        self.send_header('Pragma', 'no-cache')
++        self.send_header('Expires', '0')
++        self.send_header('X-Content-Type-Options', 'nosniff')
++        self.end_headers()
++        if body and getattr(self, 'command', 'GET') != 'HEAD':
++            self.wfile.write(body)
++
++    def do_GET(self):
++        secret = conf_get('SUB_PATH')
++        path = self.path.split('?', 1)[0]
++        if secret and path == '/' + secret:
++            try:
++                with io.open(SUB_FILE, 'rb') as fp:
++                    body = fp.read()
++            except IOError:
++                return self._reply(404, b'not found')
++            return self._reply(200, body)
++        return self._reply(404, b'not found')
++
++    do_HEAD = do_GET
++
++
++class Server4(HTTPServer):
++    pass
++
++
++class Server6(HTTPServer):
++    address_family = socket.AF_INET6
++
++    def server_bind(self):
++        # 优先双栈监听，同时服务 IPv4 与 IPv6 客户端
++        try:
++            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
++        except (socket.error, OSError):
++            pass
++        HTTPServer.server_bind(self)
++
++
++def main():
++    port = int(sys.argv[1]) if len(sys.argv) > 1 else int(conf_get('SUB_PORT', '8001'))
++    try:
++        httpd = Server6(('::', port), Handler)
++    except (socket.error, OSError):
++        httpd = Server4(('0.0.0.0', port), Handler)
++    sys.stderr.write('subd: listening on port %d' % port)
++    httpd.serve_forever()
++
++
++if __name__ == '__main__':
++    try:
++        main()
++    except KeyboardInterrupt:
++        pass
++PYEOF
++    chmod 644 "${work_dir}/sub-server.py"
++}
++
++# 生成订阅服务启动器（自动选择 python3 / python2 / busybox httpd）
++write_sub_server_sh() {
++    cat > "${work_dir}/sub-server" << 'SUBSRV'
++#!/bin/sh
++# sing-box 订阅服务启动器（不依赖 nginx）
++CONF=/etc/sing-box/sub.conf
++SUB_FILE=/etc/sing-box/sub.txt
++
++port=$(sed -n 's/^SUB_PORT=//p' "$CONF" 2>/dev/null | head -1)
++path=$(sed -n 's/^SUB_PATH=//p' "$CONF" 2>/dev/null | head -1)
++[ -z "$port" ] && port=8001
++
++if command -v python3 >/dev/null 2>&1; then
++    exec python3 /etc/sing-box/sub-server.py "$port"
++fi
++if command -v python2 >/dev/null 2>&1; then
++    exec python2 /etc/sing-box/sub-server.py "$port"
++fi
++if command -v busybox >/dev/null 2>&1; then
++    # 没有 python 时用 busybox httpd，只映射订阅路径，其余请求 404
++    { printf '/%s:%s' "$path" "$SUB_FILE"; echo; } > /etc/sing-box/httpd.conf
++    exec busybox httpd -f -p "$port" -c /etc/sing-box/httpd.conf -h /etc/sing-box
++fi
++echo "subd: need python3/python2 or busybox" >&2
++exit 1
++SUBSRV
++    chmod +x "${work_dir}/sub-server"
++}
++
++# 安装订阅服务守护进程（systemd / openrc）
++install_sub_service() {
++    local rc=0
++    if command_exists rc-service; then
++        cat > "/etc/init.d/${sub_svc}" << EOF
++#!/sbin/openrc-run
++description="sing-box subscription http service"
++command="/bin/sh"
++command_args="-c '/etc/sing-box/sub-server >> /etc/sing-box/subd.log 2>&1'"
++command_background=true
++pidfile="/var/run/${sub_svc}.pid"
++EOF
++        chmod +x "/etc/init.d/${sub_svc}"
++        rc-update add "${sub_svc}" default > /dev/null 2>&1
++        rc-service "${sub_svc}" restart > /dev/null 2>&1 || rc=1
++    elif command_exists systemctl; then
++        cat > "/etc/systemd/system/${sub_svc}.service" << EOF
++[Unit]
++Description=sing-box subscription http service
++After=network.target
++
++[Service]
++Type=simple
++WorkingDirectory=/etc/sing-box
++ExecStart=/bin/sh /etc/sing-box/sub-server
++Restart=always
++RestartSec=5
++User=root
++
++[Install]
++WantedBy=multi-user.target
++EOF
++        systemctl daemon-reload > /dev/null 2>&1
++        systemctl enable "${sub_svc}" > /dev/null 2>&1
++        systemctl restart "${sub_svc}" > /dev/null 2>&1 || rc=1
+     else
+-        manage_service "nginx" "stop" > /dev/null 2>&1
+-        pkill nginx > /dev/null 2>&1
+-    fi
+-
+-    mkdir -p /etc/nginx/conf.d
+-    [[ -f "/etc/nginx/conf.d/sing-box.conf" ]] && cp /etc/nginx/conf.d/sing-box.conf /etc/nginx/conf.d/sing-box.conf.bak.sb
+-
+-    cat > /etc/nginx/conf.d/sing-box.conf << EOF
+-server {
+-    listen $nginx_port;
+-    listen [::]:$nginx_port;
+-    server_name _;
+-
+-    add_header X-Frame-Options DENY;
+-    add_header X-Content-Type-Options nosniff;
+-    add_header X-XSS-Protection "1; mode=block";
+-
+-    location = /$password {
+-        alias /etc/sing-box/sub.txt;
+-        default_type 'text/plain; charset=utf-8';
+-        add_header Cache-Control "no-cache, no-store, must-revalidate";
+-        add_header Pragma "no-cache";
+-        add_header Expires "0";
+-    }
+-
+-    location / { return 404; }
+-
+-    location ~ /\. {
+-        deny all;
+-        access_log off;
+-        log_not_found off;
+-    }
+-}
+-EOF
+-
+-    if [ -f "/etc/nginx/nginx.conf" ]; then
+-        cp /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak.sb > /dev/null 2>&1
+-        sed -i -e '15{/include \/etc\/nginx\/modules\/\*\.conf/d;}' \
+-               -e '18{/include \/etc\/nginx\/conf\.d\/\*\.conf/d;}' /etc/nginx/nginx.conf > /dev/null 2>&1
+-        if ! grep -q "include.*conf.d" /etc/nginx/nginx.conf; then
+-            http_end_line=$(grep -n "^}" /etc/nginx/nginx.conf | tail -1 | cut -d: -f1)
+-            [ -n "$http_end_line" ] && sed -i "${http_end_line}i \    include /etc/nginx/conf.d/*.conf;" /etc/nginx/nginx.conf > /dev/null 2>&1
+-        fi
++        red "不支持的 init 系统，无法启动订阅服务"
++        return 1
++    fi
++    return $rc
++}
++
++# 订阅服务启停控制
++subsvc_ctrl() {
++    local action="$1"
++    if [ ! -f "${work_dir}/sub-server" ]; then
++        red "订阅服务未安装，请重新安装 sing-box"
++        return 2
++    fi
++    if command_exists rc-service; then
++        rc-service "${sub_svc}" "$action"
++    elif command_exists systemctl; then
++        [ "$action" = "restart" ] && systemctl daemon-reload > /dev/null 2>&1
++        systemctl "$action" "${sub_svc}"
+     else
+-        cat > /etc/nginx/nginx.conf << 'EOF'
+-user nginx;
+-worker_processes auto;
+-error_log /var/log/nginx/error.log;
+-pid /run/nginx.pid;
+-
+-events { worker_connections 1024; }
+-
+-http {
+-    include       /etc/nginx/mime.types;
+-    default_type  application/octet-stream;
+-    sendfile        on;
+-    keepalive_timeout  65;
+-    include /etc/nginx/conf.d/*.conf;
+-}
+-EOF
+-    fi
+-
+-    if nginx -t > /dev/null 2>&1; then
+-        nginx -s reload > /dev/null 2>&1 || start_nginx > /dev/null 2>&1
+-        green "nginx订阅配置已加载"
++        red "不支持的 init 系统"
++        return 1
++    fi
++}
++
++start_subsvc() {
++    if [ ! -f "${work_dir}/sub-server" ]; then
++        add_sub_conf
++        return $?
++    fi
++    subsvc_ctrl start
++}
++
++stop_subsvc()    { subsvc_ctrl stop; }
++restart_subsvc() { subsvc_ctrl restart; }
++
++# 清理旧版 nginx 订阅配置（nginx 本体不再安装/卸载，避免误伤其他站点）
++remove_legacy_nginx_conf() {
++    local conf="/etc/nginx/conf.d/sing-box.conf"
++    [ -f "$conf" ] || return 0
++    rm -f "$conf"
++    if command_exists nginx; then
++        nginx -t > /dev/null 2>&1 && nginx -s reload > /dev/null 2>&1
++    fi
++    yellow "已移除旧版 nginx 订阅配置（nginx 软件本身不做卸载）"
++}
++
++# 配置并启动订阅服务（替代原 nginx 方案）
++add_sub_conf() {
++    ensure_sub_conf
++    local port path code
++    port=$(get_sub_port)
++    path=$(get_sub_path)
++    [ -z "$port" ] && { red "订阅端口未生成，无法启动订阅服务"; return 1; }
++
++    if ! command_exists python3 && ! command_exists python2 && ! command_exists busybox; then
++        yellow "未检测到 python3，正在安装以提供订阅服务（比 nginx 轻量）..."
++        manage_packages install python3
++    fi
++
++    write_sub_server_py
++    write_sub_server_sh
++
++    if ! install_sub_service; then
++        red "订阅服务启动失败，请查看 ${work_dir}/subd.log"
++        return 1
++    fi
++    sleep 1
++
++    code=$(curl -sm 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/${path}" 2>/dev/null)
++    if [ "$code" = "200" ]; then
++        green "订阅服务已启动：端口 ${port}（内置 HTTP，无需 nginx）"
+     else
+-        yellow "nginx配置检测失败，尝试重启..."
+-        restart_nginx > /dev/null 2>&1
+-        if [ $? -ne 0 ]; then
+-            [[ -f "/etc/nginx/nginx.conf.bak.sb" ]] && cp "/etc/nginx/nginx.conf.bak.sb" /etc/nginx/nginx.conf > /dev/null 2>&1
+-            restart_nginx > /dev/null 2>&1
+-        fi
+-    fi
++        yellow "订阅服务自检未通过（返回 ${code:-无响应}），可查看 ${work_dir}/subd.log"
++    fi
++
++    remove_legacy_nginx_conf
+ }
+ 
+ # 从已安装配置中获取UUID
+@@ -694,7 +938,8 @@
+         red "缺少服务名或操作参数\n"; return 1
+     fi
+ 
+-    local status=$(check_service "$service_name" 2>/dev/null)
++    local status
++    status=$(check_service "$service_name" "$(service_file_for "$service_name")" 2>/dev/null)
+ 
+     case "$action" in
+         "start")
+@@ -731,8 +976,6 @@
+ start_argo()     { manage_service "argo" "start"; }
+ stop_argo()      { manage_service "argo" "stop"; }
+ restart_argo()   { manage_service "argo" "restart"; }
+-start_nginx()    { manage_service "nginx" "start"; }
+-restart_nginx()  { manage_service "nginx" "restart"; }
+ 
+ # 卸载 sing-box（交互式）
+ uninstall_singbox() {
+@@ -741,24 +984,29 @@
+         y|Y)
+             yellow "正在卸载 sing-box"
+             if command_exists rc-service; then
+-                rc-service sing-box stop; rc-service argo stop
+-                rm -f /etc/init.d/sing-box /etc/init.d/argo
+-                rc-update del sing-box default; rc-update del argo default
++                rc-service sing-box stop
++                rc-service argo stop
++                rc-service "${sub_svc}" stop > /dev/null 2>&1
++                rm -f /etc/init.d/sing-box /etc/init.d/argo "/etc/init.d/${sub_svc}"
++                rc-update del sing-box default
++                rc-update del argo default
++                rc-update del "${sub_svc}" default > /dev/null 2>&1
+             else
+-                systemctl stop "${server_name}"; systemctl stop argo
+-                systemctl disable "${server_name}"; systemctl disable argo
++                systemctl stop "${server_name}"
++                systemctl stop argo
++                systemctl stop "${sub_svc}" > /dev/null 2>&1
++                systemctl disable "${server_name}"
++                systemctl disable argo
++                systemctl disable "${sub_svc}" > /dev/null 2>&1
+                 systemctl daemon-reload || true
+             fi
+             rm -rf "${work_dir}" || true
+-            rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/argo.service
+-            rm -f /etc/nginx/conf.d/sing-box.conf
+-
+-            reading "\n是否卸载 Nginx？${green}(卸载请输入 ${yellow}y${re} ${green}回车将跳过卸载Nginx) (y/n): ${re}" choice
+-            case "${choice}" in
+-                y|Y) manage_packages uninstall nginx ;;
+-                *)   yellow "取消卸载Nginx\n\n" ;;
+-            esac
+-            green "\nsing-box 卸载成功\n\n" && exit 0
++            rm -f /etc/systemd/system/sing-box.service
++            rm -f /etc/systemd/system/argo.service
++            rm -f "/etc/systemd/system/${sub_svc}.service"
++            # 旧版升级用户：清理残留的 nginx 订阅配置（nginx 本体不卸载）
++            remove_legacy_nginx_conf
++            green "\nsing-box 及订阅服务卸载成功\n\n" && exit 0
+             ;;
+         *) purple "已取消卸载操作\n\n" ;;
+     esac
+@@ -787,11 +1035,13 @@
+     check_singbox &>/dev/null
+     if [ $? -eq 0 ]; then
+         yellow "sing-box 已经安装，跳过安装流程。"
++        # 兼容旧版本升级：补齐内置订阅服务，并清理旧版 nginx 订阅配置
++        [ -f "${work_dir}/sub-server" ] || add_sub_conf
+         exit 0
+     fi
+ 
+     green "开始无交互式安装 sing-box..."
+-    manage_packages install nginx jq tar openssl lsof coreutils
++    manage_packages install jq tar openssl lsof coreutils
+     install_singbox
+ 
+     if command_exists systemctl; then
+@@ -808,12 +1058,12 @@
+ 
+     sleep 5
+     get_info
+-    add_nginx_conf
++    add_sub_conf
+     create_shortcut
+     green "\nsing-box 安装完成\n"
+ }
+ 
+-# 无交互静默卸载（-u 参数），含 nginx
++# 无交互静默卸载（-u 参数），含订阅服务
+ auto_uninstall() {
+     green "开始无交互式卸载sing-box..."
+ 
+@@ -836,29 +1086,26 @@
+     rm -rf "${work_dir}"
+     rm -f /usr/bin/sb
+ 
+-    if command_exists nginx; then
+-        if command_exists rc-service; then
+-            rc-service nginx stop   > /dev/null 2>&1
+-            rc-update del nginx default > /dev/null 2>&1
+-        elif command_exists systemctl; then
+-            systemctl stop    nginx > /dev/null 2>&1
+-            systemctl disable nginx > /dev/null 2>&1
+-        fi
+-        rm -f /etc/nginx/conf.d/sing-box.conf
+-        manage_packages uninstall nginx
+-        [ -f /etc/nginx/nginx.conf.bak.sb ] && \
+-            mv /etc/nginx/nginx.conf.bak.sb /etc/nginx/nginx.conf > /dev/null 2>&1
+-    else
+-        yellow "nginx 未安装，跳过卸载 nginx。"
+-    fi
+-
+-    green "\nsing-box 及 nginx 已完全卸载!\n"
++    if command_exists rc-service; then
++        rc-service "${sub_svc}" stop > /dev/null 2>&1
++        rc-update del "${sub_svc}" default > /dev/null 2>&1
++        rm -f "/etc/init.d/${sub_svc}"
++    elif command_exists systemctl; then
++        systemctl stop "${sub_svc}" > /dev/null 2>&1
++        systemctl disable "${sub_svc}" > /dev/null 2>&1
++        rm -f "/etc/systemd/system/${sub_svc}.service"
++        systemctl daemon-reload > /dev/null 2>&1
++    fi
++    remove_legacy_nginx_conf
++
++    green "\nsing-box 及订阅服务已完全卸载!\n"
+ }
+ 
+ # 变更配置
+ change_config() {
+-    local singbox_status=$(check_singbox 2>/dev/null)
+-    local singbox_installed=$?
++    local singbox_status singbox_installed
++    singbox_status=$(check_singbox 2>/dev/null)
++    singbox_installed=$?
+ 
+     if [ $singbox_installed -eq 2 ]; then
+         yellow "sing-box 尚未安装！"; sleep 1; menu; return
+@@ -1246,7 +1493,7 @@
+ }
+ 
+ disable_open_sub() {
+-    local singbox_installed=$?
++    local singbox_installed
+     check_singbox &>/dev/null; singbox_installed=$?
+     if [ $singbox_installed -eq 2 ]; then
+         yellow "sing-box 尚未安装！"; sleep 1; menu; return
+@@ -1268,25 +1515,19 @@
+     reading "请输入选择: " choice
+     case "${choice}" in
+         1)
+-            if command -v nginx &>/dev/null; then
+-                if command_exists rc-service 2>/dev/null; then
+-                    rc-service nginx status | grep -q "started" && rc-service nginx stop || red "nginx not running"
+-                else
+-                    [ "$(systemctl is-active nginx)" = "active" ] && systemctl stop nginx || red "nginx not running"
+-                fi
+-            else
+-                yellow "Nginx is not installed"
+-            fi
++            stop_subsvc > /dev/null 2>&1
++            remove_legacy_nginx_conf > /dev/null 2>&1
+             green "\n已关闭节点订阅\n"
+             ;;
+         2)
+             server_ip=$(get_realip)
+-            password=$(tr -dc A-Za-z < /dev/urandom | head -c 32)
+-            sed -i "s|\(location = /\)[^ ]*|\1$password|" /etc/nginx/conf.d/sing-box.conf
+-            sub_port=$(grep -E 'listen [0-9]+;' "/etc/nginx/conf.d/sing-box.conf" | awk '{print $2}' | sed 's/;//' | head -1)
+-            start_nginx
+-            local link
+-            [ "$sub_port" -eq 80 ] 2>/dev/null && link="http://$server_ip/$password" || link="http://$server_ip:$sub_port/$password"
++            password=$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 32)
++            local sp link
++            ensure_sub_conf
++            sp=$(get_sub_port)
++            write_sub_conf "$sp" "$password"
++            start_subsvc > /dev/null 2>&1
++            [ "$sp" -eq 80 ] 2>/dev/null && link="http://$server_ip/$password" || link="http://$server_ip:$sp/$password"
+             green "\n已开启节点订阅\n新的节点订阅链接：$link\n"
+             ;;
+         3)
+@@ -1298,24 +1539,14 @@
+                 [[ -z $sub_port ]] && sub_port=$(shuf -i 2000-65000 -n 1)
+             done
+             green "新的订阅端口为：${purple}${sub_port}${re}"
+-            [ -f "/etc/nginx/conf.d/sing-box.conf" ] && \
+-                cp "/etc/nginx/conf.d/sing-box.conf" "/etc/nginx/conf.d/sing-box.conf.bak.$(date +%Y%m%d)"
+-            sed -i 's/listen [0-9]\+;/listen '$sub_port';/g' "/etc/nginx/conf.d/sing-box.conf"
+-            sed -i 's/listen \[::\]:[0-9]\+;/listen [::]:'$sub_port';/g' "/etc/nginx/conf.d/sing-box.conf"
+-            path=$(sed -n 's|.*location = /\([^ ]*\).*|\1|p' "/etc/nginx/conf.d/sing-box.conf")
++            new_path=$(get_sub_path)
++            write_sub_conf "$sub_port" "$new_path"
+             server_ip=$(get_realip)
+             allow_port $sub_port/tcp > /dev/null 2>&1
+-            if nginx -t > /dev/null 2>&1; then
+-                nginx -s reload > /dev/null 2>&1 || restart_nginx
+-                green "\n订阅端口更换成功\n新的订阅链接为：${purple}http://${server_ip}:${sub_port}/${path}${re}\n"
+-            else
+-                red "nginx配置测试失败，正在恢复..."
+-                latest_backup=$(ls -t /etc/nginx/conf.d/sing-box.conf.bak.* 2>/dev/null | head -1)
+-                [ -n "$latest_backup" ] && cp "$latest_backup" "/etc/nginx/conf.d/sing-box.conf"
+-                return 1
+-            fi
++            restart_subsvc > /dev/null 2>&1
++            green "\n订阅端口更换成功\n新的订阅链接为：${purple}http://${server_ip}:${sub_port}/${new_path}${re}\n"
+             ;;
+-        4) restart_nginx ;;
++        4) restart_subsvc ;;
+         0) menu ;;
+         *) red "无效的选项！" ;;
+     esac
+@@ -1484,10 +1715,10 @@
+     server_ip=$(get_realip)
+     local lujing sub_port base64_url
+ 
+-    if [ -f "/etc/nginx/conf.d/sing-box.conf" ]; then
+-        lujing=$(sed -n 's|.*location = /\([^ ]*\).*|\1|p' "/etc/nginx/conf.d/sing-box.conf")
+-        sub_port=$(sed -n 's/^\s*listen \([0-9]\+\);/\1/p' "/etc/nginx/conf.d/sing-box.conf" | head -1)
+-    fi
++    # 订阅端口与路径由内置订阅服务配置提供（旧版 nginx 配置会自动迁移）
++    ensure_sub_conf
++    lujing=$(get_sub_path)
++    sub_port=$(get_sub_port)
+     base64_url="http://${server_ip}:${sub_port}/${lujing}"
+ 
+     clear; echo ""
+@@ -2449,7 +2680,7 @@
+ # 主菜单
+ menu() {
+     singbox_status=$(check_singbox 2>/dev/null)
+-    nginx_status=$(check_nginx 2>/dev/null)
++    sub_status=$(check_subsvc 2>/dev/null)
+     argo_status=$(check_argo 2>/dev/null)
+ 
+     clear; echo ""
+@@ -2458,7 +2689,7 @@
+     green "Github地址: ${purple}https://github.com/eooce/sing-box${re}\n"
+     purple "=== 老王sing-box四合一安装脚本 ===\n"
+     purple "---Argo 状态: ${argo_status}"
+-    purple "--Nginx 状态: ${nginx_status}"
++    purple "--订阅服务状态: ${sub_status}"
+     purple "singbox 状态: ${singbox_status}\n"
+     green "1. 安装sing-box"
+     red   "2. 卸载sing-box"
+@@ -2509,7 +2740,7 @@
+         green "  -i, --install     无交互安装sing-box"
+         green "  -c, --check       查看节点信息和订阅链接"
+         green "  -r, --restart     重新获取argo临时隧道并更新到订阅"
+-        green "  -u, --uninstall   无交互卸载sing-box（含 nginx)"
++        green "  -u, --uninstall   无交互卸载sing-box（含订阅服务）"
+         green "  -h, --help        显示此帮助信息"
+         echo ""
+         green "  不带参数          进入交互式主菜单"
+@@ -2528,8 +2759,9 @@
+                     check_singbox &>/dev/null; singbox_check=$?
+                     if [ ${singbox_check} -eq 0 ]; then
+                         yellow "sing-box 已经安装！\n"
++                        [ -f "${work_dir}/sub-server" ] || add_sub_conf
+                     else
+-                        manage_packages install nginx jq tar openssl lsof coreutils
++                        manage_packages install jq tar openssl lsof coreutils
+                         install_singbox
+                         if command_exists systemctl; then
+                             main_systemd_services
+@@ -2543,7 +2775,7 @@
+                         fi
+                         sleep 5
+                         get_info
+-                        add_nginx_conf
++                        add_sub_conf
+                         create_shortcut
+                     fi
+                     ;;
