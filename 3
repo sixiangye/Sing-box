@@ -1,0 +1,742 @@
+
+# 恢复服务器原IP出站（恢复默认 route.json）
+restore_direct_outbound() {
+    yellow "\n正在恢复默认路由配置...\n"
+
+    # 恢复 outbounds.json 中的 direct 出站（不存在则插入到数组最前面）
+    if ! jq -e '.outbounds[] | select(.tag == "direct")' "$outbound_file" > /dev/null 2>&1; then
+        jq '.outbounds = [{"type": "direct", "tag": "direct"}] + .outbounds' \
+            "$outbound_file" > "${outbound_file}.tmp" && mv "${outbound_file}.tmp" "$outbound_file"
+    fi
+
+    # 恢复默认 route.json
+    cat > "${route_file}" << 'EOF'
+{
+  "route": {
+    "rule_set": [
+      {"tag":"gemini","type":"remote","format":"binary","url":"https://main.ssss.nyc.mn/gemini.srs","download_detour":"direct"},
+      {"tag":"claude","type":"remote","format":"binary","url":"https://main.ssss.nyc.mn/claude.srs","download_detour":"direct"},
+      {"tag":"openai","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/openai.srs","download_detour":"direct"},
+      {"tag":"tiktok","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/tiktok.srs","download_detour":"direct"},
+      {"tag":"twitter","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/twitter.srs","download_detour":"direct"},
+      {"tag":"google","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/google.srs","download_detour":"direct"},
+      {"tag":"telegram","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/telegram.srs","download_detour":"direct"},
+      {"tag":"youtube","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/youtube.srs","download_detour":"direct"},
+      {"tag":"netflix","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/netflix.srs","download_detour":"direct"}
+    ],
+    "rules": [{"rule_set": []}],
+    "final": "direct"
+  }
+}
+EOF
+
+    # 恢复默认 endpoints.json
+    cat > "${conf_dir}/endpoints.json" << EOF
+{
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wireguard-out",
+      "mtu": 1280,
+      "address": [
+        "172.16.0.2/32",
+        "2606:4700:110:8dfe:d141:69bb:6b80:925/128"
+      ],
+      "private_key": "YFYOAdbw1bKTHlNNi+aEjBM3BO7unuFC5rOkMRAz9XY=",
+      "peers": [
+        {
+          "address": "engage.cloudflareclient.com",
+          "port": 2408,
+          "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+          "allowed_ips": ["0.0.0.0/0", "::/0"],
+          "reserved": [78, 135, 76]
+        }
+      ]
+    }
+  ]
+}
+EOF
+    restart_singbox
+    green "\n已恢复服务器原IP出站，所有流量走 direct。\n"
+    sleep 2; warp_manage
+}
+
+delete_rule_menu() {
+    clear
+    green "当前已启用的分流规则集:"
+    jq -r '.route.rules[] | select(.rule_set != null) | .rule_set[]?' "$route_file" | nl -w2 -s'. '
+    reading "\n输入要删除的规则名称或序号: " del_input
+    if [[ "$del_input" =~ ^[0-9]+$ ]]; then
+        tag=$(jq -r --arg idx "$del_input" '[.route.rules[] | select(.rule_set != null) | .rule_set[]] | .[(($idx | tonumber) - 1)]' "$route_file")
+    else
+        tag="$del_input"
+    fi
+    if [ -z "$tag" ] || [ "$tag" == "null" ]; then
+        red "无效的选择"; sleep 1; warp_manage; return
+    fi
+    jq --arg tag "$tag" \
+       'del(.route.rules[] | select(.rule_set != null) | .rule_set[] | select(. == $tag)) |
+        .route.rules = [.route.rules[] | select(.rule_set != null and (.rule_set | length) > 0)]' \
+       "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
+    restart_singbox
+    green "规则集 '${tag}' 已禁用。"
+    sleep 1; warp_manage
+}
+
+add_socks5_proxy() {
+    clear
+    reading "请输入代理URL (支持socks://,socks5://,http:// 支持v2rayN导出的节点链接): " proxy_url
+    [ -z "$proxy_url" ] && { red "输入为空！"; sleep 1; return; }
+
+    proto=$(echo "$proxy_url" | grep -oP '^[a-zA-Z0-9]+(?=://)')
+    [[ ! "$proto" =~ ^(socks5|socks|http)$ ]] && { red "不支持的协议"; sleep 2; return; }
+    case "$proto" in
+        socks|socks5) outbound_type="socks" ;;
+        http)         outbound_type="http" ;;
+    esac
+
+    after_proto="${proxy_url#*://}"
+    if [[ "$after_proto" == *"#"* ]]; then
+        tag_from_url="${after_proto##*#}"; after_proto="${after_proto%%#*}"
+    else
+        tag_from_url=""
+    fi
+
+    if [[ "$after_proto" == *"@"* ]]; then
+        user_pass="${after_proto%%@*}"; host_port="${after_proto##*@}"
+    else
+        user_pass=""; host_port="$after_proto"
+    fi
+
+    user=""; password=""
+    if [ -n "$user_pass" ]; then
+        decoded=$(echo "$user_pass" | base64 -d 2>/dev/null)
+        if [ -n "$decoded" ] && [[ "$decoded" != "$user_pass" ]] && [[ "$decoded" == *":"* ]]; then
+            user="${decoded%%:*}"; password="${decoded#*:}"
+        elif [[ "$user_pass" == *":"* ]]; then
+            user="${user_pass%%:*}"; password="${user_pass#*:}"
+        else
+            user="$user_pass"
+        fi
+    fi
+
+    server="${host_port%%:*}"; port="${host_port##*:}"
+    [ -z "$server" ] || [ -z "$port" ] && { red "格式错误：缺少ip或端口"; sleep 2; return; }
+
+    [[ "$proto" == "socks" || "$proto" == "socks5" ]] && check_proto="socks5" || check_proto="$proto"
+
+
+    local proxy_auth=""
+    [ -n "$user" ] && [ -n "$password" ] && proxy_auth="${user}:${password}@" || \
+        { [ -n "$user" ] && proxy_auth="${user}@"; }
+
+    # 测试连通性
+    yellow "检测到代理 ${check_proto}://${server}:${port}，正在测试连通性..."
+    local curl_proxy_url="${check_proto}://${proxy_auth}${server}:${port}"
+    local test_result
+    test_result=$(curl -s --max-time 10 --proxy "$curl_proxy_url" "https://api.ip.sb" 2>/dev/null)
+    if [ -z "$test_result" ]; then
+        yellow "警告：通过本地代理访问外网失败，请确认代理服务正在运行。"
+        reading "是否仍然添加此代理？(y/n): " force_add
+        [[ ! "$force_add" =~ ^[yY]$ ]] && { yellow "已取消"; sleep 1; return; }
+    else
+        green "${check_proto}代理可用，出口IP: $test_result"
+    fi
+
+    [ -n "$tag_from_url" ] && tag="$tag_from_url" || tag="${outbound_type}-${server}-${port}"
+    jq -e --arg tag "$tag" '.outbounds[] | select(.tag == $tag)' "$outbound_file" >/dev/null 2>&1 \
+        && { red "出站标签 '${tag}' 已存在"; sleep 2; return; }
+
+    # 根据是否有账号密码，决定写入字段，避免空字符串导致 sing-box 报错
+    if [ -n "$user" ] && [ -n "$password" ]; then
+        jq --arg type "$outbound_type" --arg tag "$tag" --arg server "$server" \
+           --arg port "$port" --arg user "$user" --arg password "$password" \
+           '.outbounds += [{"type":$type,"tag":$tag,"server":$server,"server_port":($port|tonumber),"username":$user,"password":$password}]' \
+           "$outbound_file" > "${outbound_file}.tmp" && mv "${outbound_file}.tmp" "$outbound_file"
+    else
+        # 无账号密码：不写 username/password 字段
+        jq --arg type "$outbound_type" --arg tag "$tag" --arg server "$server" \
+           --arg port "$port" \
+           '.outbounds += [{"type":$type,"tag":$tag,"server":$server,"server_port":($port|tonumber)}]' \
+           "$outbound_file" > "${outbound_file}.tmp" && mv "${outbound_file}.tmp" "$outbound_file"
+    fi
+
+    if jq -e '.route.rules | length > 0' "$route_file" >/dev/null 2>&1; then
+        jq --arg tag "$tag" '.route.rules[].outbound = $tag' "$route_file" > "${route_file}.tmp" \
+            && mv "${route_file}.tmp" "$route_file"
+        yellow "已将现有分流规则出站切换为 '${tag}'。"
+    fi
+
+    restart_singbox
+    green "\n${tag} 代理出站已添加\n"
+    sleep 2; warp_manage
+}
+
+delete_socks5_proxy() {
+    clear
+    green "当前可用出站列表:"
+    local out_list=$(jq -r '[.outbounds[] | select(.tag != "direct")] | to_entries | .[] | "\(.key+1). \(.value.tag) [\(.value.type)]"' "$outbound_file" 2>/dev/null)
+    [ -z "$out_list" ] && { yellow "没有可删除的出站。"; sleep 2; return; }
+    echo "$out_list"
+
+    reading "输入要删除的出站编号或标签: " del_input
+    if [[ "$del_input" =~ ^[0-9]+$ ]]; then
+        tag=$(jq -r --arg idx "$del_input" '.outbounds | map(select(.tag != "direct")) | .[($idx | tonumber)-1].tag // empty' "$outbound_file")
+        [ -z "$tag" ] && { red "编号无效！"; sleep 1; return; }
+    else
+        tag="$del_input"
+        jq -e --arg tag "$tag" '.outbounds[] | select(.tag == $tag)' "$outbound_file" > /dev/null 2>&1 || { red "标签 '${tag}' 不存在！"; sleep 1; return; }
+    fi
+    [ "$tag" == "wireguard-out" ] && { red "wireguard-out 为系统内置，不可删除！"; sleep 2; return; }
+
+    jq --arg tag "$tag" 'del(.outbounds[] | select(.tag == $tag))' "$outbound_file" > "${outbound_file}.tmp" && mv "${outbound_file}.tmp" "$outbound_file"
+    jq --arg tag "$tag" '.route.rules = [.route.rules[] | select(.outbound != $tag)]' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
+
+    restart_singbox
+    green "${tag} 代理出站已删除。"
+    sleep 1
+}
+
+# ============================================================
+# 协议管理模块 - 增加/删除 socks5 / anytls / shadowsocks-2022
+# ============================================================
+
+# 检查指定 tag 是否已在 inbounds 中存在
+proto_exists() {
+    local tag="$1"
+    jq -e --arg tag "$tag" '.inbounds[] | select(.tag == $tag)' "${conf_dir}/inbounds.json" > /dev/null 2>&1
+}
+
+# 更新订阅文件
+remove_url_by_tag() {
+    local tag="$1"
+    sed -i '/'^${tag}':\/\//d' "$client_dir"
+    sed -i '/^$/{N; /\n$/D}' "$client_dir"
+}
+
+update_sub() {
+    local sub_file="${work_dir}/sub.txt"
+    base64_content=$(cat "$client_dir" | base64 | tr -d '\n\r')
+    echo "$base64_content" > "$sub_file"
+}
+
+# ---- Socks5 入站 ----
+add_socks5_inbound() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    local tag="socks5-in"
+
+    if proto_exists "$tag"; then
+        yellow "Socks5 协议已存在，无需重复添加。"; sleep 1; return
+    fi
+
+    # 获取当前UUID用于自动填充
+    local current_uuid
+    current_uuid=$(get_current_uuid | tr -d '\n\r')
+
+    # 端口输入验证循环
+    while true; do
+        reading "请输入 Socks5 监听端口 (回车随机生成): " sk_port
+        if [ -z "$sk_port" ]; then
+            sk_port=$(shuf -i 10000-65000 -n 1)
+            green "socks5监听端口：${purple}${sk_port}${re}"
+            break
+        fi
+        
+        # 统一验证端口格式和范围
+        if [[ ! "$sk_port" =~ ^[0-9]+$ ]] || [ "$sk_port" -gt 65535 ] || [ "$sk_port" -lt 1 ]; then
+            yellow "错误：端口必须是1-65535之间的数字！"
+            continue
+        fi
+        
+        green "socks5监听端口：${purple}${sk_port}${re}"
+        break
+    done
+
+    reading "请输入 Socks5 用户名 (回车自动使用UUID前8位): " sk_user
+    if [ -n "$sk_user" ]; then
+        green "socks5用户名：${purple}${sk_user}${re}"
+    else
+        if [ -n "$current_uuid" ]; then
+            sk_user=$(printf '%s' "${current_uuid:0:8}" | tr -d '\n\r')
+            green "自动设置用户名: ${purple}${sk_user}${re}"
+        else
+            red "无法获取UUID，请手动输入用户名"
+            reading "请输入 Socks5 用户名: " sk_user
+            [ -z "$sk_user" ] && { red "用户名不能为空"; sleep 1; return; }
+        fi
+    fi
+
+    reading "请输入 Socks5 密码 (回车自动使用UUID后12位): " sk_pass
+    if [ -n "$sk_pass" ]; then
+        green "socks5密码：${purple}${sk_pass}${re}"
+    else
+        if [ -n "$current_uuid" ]; then
+            sk_pass=$(printf '%s' "${current_uuid: -12}" | tr -d '\n\r')
+            green "自动设置密码: ${purple}${sk_pass}${re}"
+        else
+            red "无法获取UUID，请手动输入密码"
+            reading "请输入 Socks5 密码: " sk_pass
+            [ -z "$sk_pass" ] && { red "密码不能为空"; sleep 1; return; }
+        fi
+    fi
+
+    jq --arg tag "$tag" \
+       --argjson port "$sk_port" \
+       --arg user "$sk_user" \
+       --arg pass "$sk_pass" \
+       '.inbounds += [{
+           "type": "socks",
+           "tag": $tag,
+           "listen": "::",
+           "listen_port": $port,
+           "users": [{"username": $user, "password": $pass}]
+       }]' "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
+
+    allow_port ${sk_port}/tcp ${sk_port}/udp > /dev/null 2>&1
+
+    local server_ip
+    server_ip=$(get_realip)
+    local isp
+    isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' \
+        | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' \
+        | sed 's/ /_/g' || echo "Socks5")
+
+    local url_line="socks://$(printf '%s' "${sk_user}:${sk_pass}" | base64 -w0)@${server_ip}:${sk_port}#${isp}"
+
+    echo "" >> "${client_dir}"
+    echo "${url_line}" >> "${client_dir}"
+    update_sub
+
+    restart_singbox
+
+    green "\nSocks5 协议已添加！"
+    green "端口: ${purple}${sk_port}${re}"
+    green "用户名: ${purple}${sk_user}${re}  ${green}密码:${re} ${purple}${sk_pass}${re}"
+    green "节点链接: ${purple}${url_line}${re}\n"
+    [ -x "${work_dir}/qrencode" ] && "${work_dir}/qrencode" "$url_line"
+}
+
+remove_socks5_inbound() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    local tag="socks5-in"
+
+    if ! proto_exists "$tag"; then
+        yellow "Socks5 协议未添加，无需删除。"; sleep 1; return
+    fi
+
+    jq --arg tag "$tag" 'del(.inbounds[] | select(.tag == $tag))' \
+        "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
+
+    remove_url_by_tag "socks"
+    update_sub
+    restart_singbox
+    green "\nSocks5 协议已删除\n"
+}
+
+# ---- AnyTLS ----
+add_anytls() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    local tag="anytls"
+
+    if proto_exists "$tag"; then
+        yellow "AnyTLS 协议已存在，无需重复添加。"; sleep 1; return
+    fi
+
+    # 使用已安装协议的UUID作为密码
+    local current_uuid
+    current_uuid=$(get_current_uuid)
+    if [ -z "$current_uuid" ]; then
+        red "无法获取当前UUID，请确认 sing-box 已正确安装并配置。"; sleep 2; return
+    fi
+
+    # 端口输入验证循环
+    while true; do
+        reading "请输入 AnyTLS 监听端口 (回车随机生成): " at_port
+        
+        if [ -z "$at_port" ]; then
+            at_port=$(shuf -i 10000-65000 -n 1)
+            green "Anytls监听端口：${purple}${at_port}${re}"
+            break
+        fi
+        
+        if [[ ! "$at_port" =~ ^[0-9]+$ ]] || [ "$at_port" -gt 65535 ] || [ "$at_port" -lt 1 ]; then
+            yellow "错误：端口必须是1-65535之间的数字！"
+            continue
+        fi
+        
+        green "Anytls监听端口：${purple}${at_port}${re}"
+        break
+    done
+
+    jq --arg tag "$tag" \
+       --argjson port "$at_port" \
+       --arg pass "$current_uuid" \
+       --arg cert "${work_dir}/cert.pem" \
+       --arg key "${work_dir}/private.key" \
+       '.inbounds += [{
+           "type": "anytls",
+           "tag": $tag,
+           "listen": "::",
+           "listen_port": $port,
+           "users": [{"password": $pass}],
+           "tls": {
+               "enabled": true,
+               "certificate_path": $cert,
+               "key_path": $key
+           }
+       }]' "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
+
+    allow_port ${at_port}/tcp > /dev/null 2>&1
+
+    local server_ip
+    server_ip=$(get_realip)
+    local isp
+    isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' \
+        | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' \
+        | sed 's/ /_/g' || echo "AnyTLS")
+
+    local url_line="anytls://${current_uuid}@${server_ip}:${at_port}?insecure=1&sni=bing.com#${isp}"
+
+    echo "" >> "${client_dir}"
+    echo "${url_line}" >> "${client_dir}"
+    update_sub
+
+    restart_singbox
+
+    green "\nAnyTLS 协议已添加！"
+    green "密码(UUID): ${purple}${current_uuid}${re}"
+    green "端口: ${purple}${at_port}${re}"
+    green "节点链接:\n${purple}${url_line}${re}\n"
+    [ -x "${work_dir}/qrencode" ] && "${work_dir}/qrencode" "$url_line"
+}
+
+remove_anytls() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    local tag="anytls"
+
+    if ! proto_exists "$tag"; then
+        yellow "AnyTLS 协议未添加，无需删除。"; sleep 1; return
+    fi
+
+    jq --arg tag "$tag" 'del(.inbounds[] | select(.tag == $tag))' \
+        "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
+
+    remove_url_by_tag "anytls"
+    update_sub
+    restart_singbox
+    green "\nAnyTLS 协议已删除\n"
+}
+
+# ---- Shadowsocks-2022 ----
+add_ss2022() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    local tag="shadowsocks-2022"
+
+    if proto_exists "$tag"; then
+        yellow "Shadowsocks-2022 协议已存在，无需重复添加。"; sleep 1; return
+    fi
+
+    # 端口输入验证循环
+    while true; do
+        reading "请输入 Shadowsocks-2022 监听端口 (回车随机生成): " ss_port
+        
+        if [ -z "$ss_port" ]; then
+            ss_port=$(shuf -i 10000-65000 -n 1)
+            green "Shadowsocks-2022监听端口：${purple}${ss_port}${re}"
+            break
+        fi
+        
+        if [[ ! "$ss_port" =~ ^[0-9]+$ ]] || [ "$ss_port" -gt 65535 ] || [ "$ss_port" -lt 1 ]; then
+            yellow "错误：端口必须是1-65535之间的数字！"
+            continue
+        fi
+        
+        green "Shadowsocks-2022监听端口：${purple}${ss_port}${re}"
+        break
+    done
+
+    echo ""
+    green "请选择加密方式:"
+    green "1. 2022-blake3-aes-128-gcm       (推荐，密钥16字节)"
+    green "2. 2022-blake3-aes-256-gcm       (密钥32字节)"
+    green "3. 2022-blake3-chacha20-poly1305 (密钥32字节)"
+    reading "请输入选择 (默认1): " ss_method_choice
+    local ss_method key_len
+    case "${ss_method_choice}" in
+        2) ss_method="2022-blake3-aes-256-gcm";        key_len=32 ;;
+        3) ss_method="2022-blake3-chacha20-poly1305";   key_len=32 ;;
+        *) ss_method="2022-blake3-aes-128-gcm";         key_len=16 ;;
+    esac
+    green "加密方式为：${purple}${ss_method}${re}"
+    local ss_key
+    ss_key=$(dd if=/dev/urandom bs=1 count=${key_len} 2>/dev/null | base64 -w0)
+    
+    jq --arg tag "$tag" \
+       --argjson port "$ss_port" \
+       --arg method "$ss_method" \
+       --arg key "$ss_key" \
+       '.inbounds += [{
+           "type": "shadowsocks",
+           "tag": $tag,
+           "listen": "::",
+           "listen_port": $port,
+           "method": $method,
+           "password": $key,
+           "multiplex": {"enabled": true}
+       }]' "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
+
+    allow_port ${ss_port}/tcp ${ss_port}/udp > /dev/null 2>&1
+
+    local server_ip
+    server_ip=$(get_realip)
+    local isp
+    isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' \
+        | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' \
+        | sed 's/ /_/g' || echo "SS2022")
+
+    local ss_userinfo
+    ss_userinfo=$(printf '%s:%s' "${ss_method}" "${ss_key}" | base64 -w0)
+    local url_line="ss://${ss_userinfo}@${server_ip}:${ss_port}#${isp}"
+
+    echo "" >> "${client_dir}"
+    echo "${url_line}" >> "${client_dir}"
+    update_sub
+
+    restart_singbox
+
+    green "\nShadowsocks-2022 协议已添加！"
+    green "加密方式: ${purple}${ss_method}${re}"
+    green "密钥(base64): ${purple}${ss_key}${re}"
+    green "端口: ${purple}${ss_port}${re}"
+    green "节点链接:\n${purple}${url_line}${re}\n"
+    [ -x "${work_dir}/qrencode" ] && "${work_dir}/qrencode" "$url_line"
+}
+
+remove_ss2022() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    local tag="shadowsocks-2022"
+
+    if ! proto_exists "$tag"; then
+        yellow "Shadowsocks-2022 协议未添加，无需删除。"; sleep 1; return
+    fi
+
+    jq --arg tag "$tag" 'del(.inbounds[] | select(.tag == $tag))' \
+        "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
+
+    remove_url_by_tag "ss"
+    update_sub
+    restart_singbox
+    green "\nShadowsocks-2022 协议已删除\n"
+}
+
+# 显示当前已启用的额外协议状态
+show_extra_proto_status() {
+    local inbounds_file="${conf_dir}/inbounds.json"
+    echo ""
+    green "--- 额外协议状态 ---"
+
+    # Socks5
+    if jq -e '.inbounds[] | select(.tag == "socks5-in")' "$inbounds_file" > /dev/null 2>&1; then
+        local sk_port sk_user
+        sk_port=$(jq -r '.inbounds[] | select(.tag == "socks5-in") | .listen_port' "$inbounds_file")
+        sk_user=$(jq -r '.inbounds[] | select(.tag == "socks5-in") | .users[0].username // "N/A"' "$inbounds_file")
+        sk_pass=$(jq -r '.inbounds[] | select(.tag == "socks5-in") | .users[0].password // "N/A"' "$inbounds_file")
+        echo -e " Socks5:           ${green}已启用${re} (端口: ${skyblue}${sk_port}${re}, 用户名: ${skyblue}${sk_user}${re}，密码：${skyblue}${sk_pass}${re})"
+    else
+        echo -e " Socks5:           ${yellow}未启用${re}"
+    fi
+
+    # AnyTLS
+    if jq -e '.inbounds[] | select(.tag == "anytls")' "$inbounds_file" > /dev/null 2>&1; then
+        local at_port at_pass
+        at_port=$(jq -r '.inbounds[] | select(.tag == "anytls") | .listen_port' "$inbounds_file")
+        at_pass=$(jq -r '.inbounds[] | select(.tag == "anytls") | .users[0].password // "N/A"' "$inbounds_file")
+        echo -e " AnyTLS:           ${green}已启用${re} (端口: ${skyblue}${at_port}${re}, 密码: ${skyblue}${at_pass}${re})"
+    else
+        echo -e " AnyTLS:           ${yellow}未启用${re}"
+    fi
+
+    # Shadowsocks-2022
+    if jq -e '.inbounds[] | select(.tag == "shadowsocks-2022")' "$inbounds_file" > /dev/null 2>&1; then
+        local ss_port ss_method
+        ss_port=$(jq -r '.inbounds[] | select(.tag == "shadowsocks-2022") | .listen_port' "$inbounds_file")
+        ss_method=$(jq -r '.inbounds[] | select(.tag == "shadowsocks-2022") | .method' "$inbounds_file")
+        echo -e " Shadowsocks-2022: ${green}已启用${re} (端口: ${skyblue}${ss_port}${re}, 加密: ${skyblue}${ss_method}${re})"
+    else
+        echo -e " Shadowsocks-2022: ${yellow}未启用${re}"
+    fi
+    echo ""
+}
+
+# 协议管理主菜单
+manage_protocols() {
+    check_singbox &>/dev/null
+    if [ $? -eq 2 ]; then
+        yellow "sing-box 尚未安装！请先安装 sing-box。"; sleep 2; menu; return
+    fi
+
+    clear; echo ""
+    green "=== 协议管理 (增加/删除) ===\n"
+    show_extra_proto_status
+
+    green "--- Socks5 协议 ---"
+    green "1. 添加 Socks5 协议"
+    red   "2. 删除 Socks5 协议"
+    skyblue "-----------------------------"
+    green "--- AnyTLS 协议 ---"
+    green "3. 添加 AnyTLS 协议"
+    red   "4. 删除 AnyTLS 协议"
+    skyblue "-----------------------------"
+    green "--- Shadowsocks-2022 协议 ---"
+    green "5. 添加 Shadowsocks-2022 协议"
+    red   "6. 删除 Shadowsocks-2022 协议"
+    skyblue "-----------------------------"
+    purple "0. 返回主菜单"
+    skyblue "-----------------------------"
+    reading "请输入选择: " proto_choice
+    echo ""
+    case "${proto_choice}" in
+        1) add_socks5_inbound ;;
+        2) remove_socks5_inbound ;;
+        3) add_anytls ;;
+        4) remove_anytls ;;
+        5) add_ss2022 ;;
+        6) remove_ss2022 ;;
+        0) menu; return ;;
+        *) red "无效的选项！" ;;
+    esac
+    read -n 1 -s -r -p $'\n\033[1;91m按任意键返回协议管理菜单...\033[0m\n'
+    manage_protocols
+}
+
+# 主菜单
+menu() {
+    singbox_status=$(check_singbox 2>/dev/null)
+    sub_status=$(check_subsvc 2>/dev/null)
+    argo_status=$(check_argo 2>/dev/null)
+
+    clear; echo ""
+    green "Telegram群组: ${purple}https://t.me/eooceu${re}"
+    green "YouTube频道: ${purple}https://youtube.com/@eooce${re}"
+    green "Github地址: ${purple}https://github.com/eooce/sing-box${re}\n"
+    purple "=== 老王sing-box四合一安装脚本 ===\n"
+    purple "---Argo 状态: ${argo_status}"
+    purple "--订阅服务状态: ${sub_status}"
+    purple "singbox 状态: ${singbox_status}\n"
+    green "1. 安装sing-box"
+    red   "2. 卸载sing-box"
+    echo "==============="
+    green "3. sing-box管理"
+    green "4. Argo隧道管理"
+    echo "==============="
+    green "5. 查看节点信息"
+    green "6. 修改节点配置"
+    green "7. 管理节点订阅"
+    green "8. WARP分流管理"
+    echo "==============="
+    green "9. 增加/删除协议"
+    echo "==============="
+    purple "10. ssh综合工具箱"
+    echo "==============="
+    red "0. 退出脚本"
+    echo "==========="
+    # ← 去掉 reading，只负责显示
+}
+
+# 捕获 Ctrl+C
+trap 'red "\n强制退出"; exit' INT
+
+# ---- 参数解析入口 ----
+case "$1" in
+    -i | --install)
+        auto_install
+        exit 0
+        ;;
+    -u | --uninstall)
+        auto_uninstall
+        exit 0
+        ;;
+    -c | --check)
+        check_nodes
+        exit 0
+        ;;
+    -r | --restart)
+        get_quick_tunnel
+        change_argo_domain
+        exit 0
+        ;;
+    -h | --help)
+        echo ""
+        green "用法: [sb或脚本] [参数], 示例: sb -c(查看节点信息)"
+        echo ""
+        green "  -i, --install     无交互安装sing-box"
+        green "  -c, --check       查看节点信息和订阅链接"
+        green "  -r, --restart     重新获取argo临时隧道并更新到订阅"
+        green "  -u, --uninstall   无交互卸载sing-box（含订阅服务）"
+        green "  -h, --help        显示此帮助信息"
+        echo ""
+        green "  不带参数          进入交互式主菜单"
+        echo ""
+        exit 0
+        ;;
+    "")
+        # 无参数：进入交互式主菜单
+        while true; do
+            menu
+            reading "请输入选择(0-10): " choice 
+            echo ""
+            need_pause=true  
+            case "${choice}" in
+                1)
+                    check_singbox &>/dev/null; singbox_check=$?
+                    if [ ${singbox_check} -eq 0 ]; then
+                        yellow "sing-box 已经安装！\n"
+                        [ -f "${work_dir}/sub-server" ] || add_sub_conf
+                    else
+                        manage_packages install jq tar openssl lsof coreutils
+                        install_singbox
+                        if command_exists systemctl; then
+                            main_systemd_services
+                        elif command_exists rc-update; then
+                            alpine_openrc_services
+                            change_hosts
+                            rc-service sing-box restart
+                            rc-service argo restart
+                        else
+                            echo "Unsupported init system"; exit 1
+                        fi
+                        sleep 5
+                        get_info
+                        add_sub_conf
+                        create_shortcut
+                    fi
+                    ;;
+                2)  uninstall_singbox;  need_pause=false ;;
+                3)  manage_singbox;     need_pause=false ;;
+                4)  manage_argo;        need_pause=true ;;
+                5)  check_nodes;        need_pause=true ;;
+                6)  change_config;      need_pause=true ;;
+                7)  disable_open_sub;   need_pause=true ;;
+                8)  warp_manage;        need_pause=false ;;
+                9)  manage_protocols;   need_pause=false ;;
+                10)
+                    clear
+                    bash <(curl -Ls ssh_tool.eooce.com)
+                    need_pause=false
+                    ;;
+                0)  exit 0 ;;       
+                *)
+                    red "无效的选项，请输入 0-10"
+                    need_pause=true
+                    ;;
+            esac
+            [ "$need_pause" = true ] && read -n 1 -s -r -p $'\033[1;91m按任意键返回...\033[0m'
+        done
+        ;;
+    *)
+        red "未知参数: $1"
+        echo ""
+        green "用法: sb [参数],相关参数:[-i|-u|-c|-r|-h], 首次安装：bash脚本 -i(前面可带环境变量)"
+        exit 1
+        ;;
+esac
