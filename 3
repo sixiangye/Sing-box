@@ -88,7 +88,7 @@ add_socks5_proxy() {
     reading "请输入代理URL (支持socks://,socks5://,http:// 支持v2rayN导出的节点链接): " proxy_url
     [ -z "$proxy_url" ] && { red "输入为空！"; sleep 1; return; }
 
-    proto=$(echo "$proxy_url" | grep -oP '^[a-zA-Z0-9]+(?=://)')
+    proto=$(printf '%s' "$proxy_url" | sed -n 's#^\([a-zA-Z0-9][a-zA-Z0-9+.-]*\)://.*#\1#p')
     [[ ! "$proto" =~ ^(socks5|socks|http)$ ]] && { red "不支持的协议"; sleep 2; return; }
     case "$proto" in
         socks|socks5) outbound_type="socks" ;;
@@ -297,11 +297,9 @@ add_socks5_inbound() {
     local server_ip
     server_ip=$(get_realip)
     local isp
-    isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' \
-        | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' \
-        | sed 's/ /_/g' || echo "Socks5")
+    isp=$(get_isp)
 
-    local url_line="socks://$(printf '%s' "${sk_user}:${sk_pass}" | base64 -w0)@${server_ip}:${sk_port}#${isp}"
+    local url_line="socks://$(printf '%s' "${sk_user}:${sk_pass}" | b64_stdin)@${server_ip}:${sk_port}#${isp}"
 
     echo "" >> "${client_dir}"
     echo "${url_line}" >> "${client_dir}"
@@ -391,9 +389,7 @@ add_anytls() {
     local server_ip
     server_ip=$(get_realip)
     local isp
-    isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' \
-        | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' \
-        | sed 's/ /_/g' || echo "AnyTLS")
+    isp=$(get_isp)
 
     local url_line="anytls://${current_uuid}@${server_ip}:${at_port}?insecure=1&sni=bing.com#${isp}"
 
@@ -469,7 +465,7 @@ add_ss2022() {
     esac
     green "加密方式为：${purple}${ss_method}${re}"
     local ss_key
-    ss_key=$(dd if=/dev/urandom bs=1 count=${key_len} 2>/dev/null | base64 -w0)
+    ss_key=$(dd if=/dev/urandom bs=1 count=${key_len} 2>/dev/null | b64_stdin)
     
     jq --arg tag "$tag" \
        --argjson port "$ss_port" \
@@ -490,12 +486,10 @@ add_ss2022() {
     local server_ip
     server_ip=$(get_realip)
     local isp
-    isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' \
-        | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' \
-        | sed 's/ /_/g' || echo "SS2022")
+    isp=$(get_isp)
 
     local ss_userinfo
-    ss_userinfo=$(printf '%s:%s' "${ss_method}" "${ss_key}" | base64 -w0)
+    ss_userinfo=$(printf '%s:%s' "${ss_method}" "${ss_key}" | b64_stdin)
     local url_line="ss://${ss_userinfo}@${server_ip}:${ss_port}#${isp}"
 
     echo "" >> "${client_dir}"
@@ -693,7 +687,7 @@ case "$1" in
                         yellow "sing-box 已经安装！\n"
                         [ -f "${work_dir}/sub-server" ] || add_sub_conf
                     else
-                        manage_packages install jq tar openssl lsof coreutils
+                        manage_packages install curl jq tar openssl lsof coreutils
                         install_singbox
                         if command_exists systemctl; then
                             main_systemd_services
