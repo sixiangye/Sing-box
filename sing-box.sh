@@ -70,6 +70,500 @@ check_nginx() {
     check_service "nginx" "$(command -v nginx)"
 }
 
+# =========================================================
+# Nginx 共存层（与 Nginx-X 等"主配置所有者"共存）
+#   C1 三态所有权 nx|sb|other：只有 sb 才有主配置写入权
+#   C2 目录探测：从 nginx.conf 的 include 图推导 server 片段目录
+#   C3 标记协议：# managed_by=sing-box + 元数据注释即真相
+#   C4 互斥：对同一 server 目录 inode 加 flock（优先 --close）
+#   C5 端口：订阅端口独占；nx 存在时 80/443 默认拒绝
+#   C6 卸载：默认不卸载 nginx、不回滚主配置
+#   C7 生效验证：nginx -t 不校验 bind，必须复核监听与 error.log
+# =========================================================
+SB_NGINX_CONF="${SB_NGINX_CONF:-/etc/nginx/nginx.conf}"
+SB_NGINX_BIN="${SB_NGINX_BIN:-nginx}"
+SB_FRAGMENT_NAME="sing-box.conf"
+SB_OWN_MARKER=".installed-by-sb"
+SB_BACKUP_DIR="${work_dir}/backup"
+
+# C1 三态所有权：nx（Nginx-X 管理）/ sb（本脚本安装）/ other（系统或未知）
+sb_nginx_owner() {
+    if [[ -d /opt/Nginx-X ]] || [[ -x /usr/local/bin/nx ]] || [[ -d /root/.config/nginxx ]] || command_exists nx; then
+        printf '%s\n' nx
+    elif [[ -f "${work_dir}/${SB_OWN_MARKER}" ]]; then
+        printf '%s\n' sb
+    else
+        printf '%s\n' other
+    fi
+}
+
+sb_nginx_owner_label() {
+    case "${1:-other}" in
+        nx) printf '%s' 'Nginx-X 管理的 nginx' ;;
+        sb) printf '%s' '本脚本安装的 nginx' ;;
+        *)  printf '%s' '系统/其他方式安装的 nginx' ;;
+    esac
+}
+
+# C2 从主配置的 include 图推导 server 片段目录（http.d 优先，其次 conf.d）
+sb_nginx_server_dir() {
+    local conf="$SB_NGINX_CONF" d p
+    [[ -f "$conf" ]] || return 1
+    for d in /etc/nginx/http.d /etc/nginx/conf.d; do
+        [[ -d "$d" ]] || continue
+        if grep -qE "^[[:space:]]*include[[:space:]]+${d}/\*\.conf" "$conf" 2>/dev/null; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        d="$(dirname -- "$p")"
+        case "$d" in
+            */conf.d|*/http.d) printf '%s\n' "$d"; return 0 ;;
+        esac
+    done < <(grep -oE 'include[[:space:]]+[^;]*/\*\.conf' "$conf" 2>/dev/null | awk '{print $2}')
+    return 1
+}
+
+sb_nginx_include_ok() {
+    local dir="$1"
+    [[ -f "$SB_NGINX_CONF" ]] || return 1
+    grep -qE "^[[:space:]]*include[[:space:]]+${dir}/\*\.conf" "$SB_NGINX_CONF" 2>/dev/null
+}
+
+# 仅在 sb 所有权下使用：结构化定位唯一 http 块，插入一行 include
+sb_nginx_inject_include() {
+    local dir="$1" conf="$SB_NGINX_CONF" line_inc open close tmp bak
+    line_inc="    include ${dir}/*.conf;"
+    read -r open close < <(awk '
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            if (!started && line ~ /^[[:space:]]*http[[:space:]]*[{]/) started = NR
+            o = gsub(/[{]/, "", line)
+            c = gsub(/[}]/, "", line)
+            depth += o - c
+            if (started && depth == 0) { print started, NR; exit }
+        }' "$conf")
+    if [[ -z "${open:-}" || -z "${close:-}" ]]; then
+        red "无法在 ${conf} 中唯一定位 http 块，未修改主配置。"
+        return 1
+    fi
+    mkdir -p "$SB_BACKUP_DIR" || return 1
+    bak="${SB_BACKUP_DIR}/nginx.conf.$(date +%Y%m%d%H%M%S).$$.bak"
+    cp -a "$conf" "$bak" || return 1
+    tmp="$(mktemp)" || return 1
+    if ! awk -v n="$close" -v inc="$line_inc" 'NR == n { print inc } { print }' "$conf" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! cat "$tmp" > "$conf"; then
+        rm -f "$tmp"
+        cp -a "$bak" "$conf"
+        return 1
+    fi
+    rm -f "$tmp"
+    if ! "$SB_NGINX_BIN" -t >/dev/null 2>&1; then
+        red "插入 include 后 nginx 校验失败，已恢复主配置：${bak}"
+        cp -a "$bak" "$conf"
+        return 1
+    fi
+    green "已在 ${conf} 的 http 块内加入：${line_inc}"
+    return 0
+}
+
+sb_nginx_ensure_include() {
+    local dir="$1" owner="${2:-other}"
+    [[ -f "$SB_NGINX_CONF" ]] || { yellow "未找到主配置 ${SB_NGINX_CONF}"; return 1; }
+    sb_nginx_include_ok "$dir" && return 0
+    red "主配置未 include ${dir}/*.conf，订阅片段不会生效。"
+    case "$owner" in
+        sb)
+            yellow "本机 nginx 由本脚本安装（${SB_OWN_MARKER}），执行最小化安全插入..."
+            sb_nginx_inject_include "$dir"
+            ;;
+        nx)
+            yellow "检测到 Nginx-X 管理 nginx：本脚本不会改写主配置。"
+            yellow "请在 Nginx-X 的配置目录完成 include，或手工在 ${SB_NGINX_CONF} 的 http { } 内加入："
+            yellow "    include ${dir}/*.conf;"
+            return 1
+            ;;
+        *)
+            yellow "未确认 nginx 归属：本脚本不会改写主配置。请手工在 http { } 内加入："
+            yellow "    include ${dir}/*.conf;"
+            yellow "若确认 nginx 由本脚本独占管理，可执行：touch ${work_dir}/${SB_OWN_MARKER} 后重试。"
+            return 1
+            ;;
+    esac
+}
+
+# C3 元数据即真相：自己的片段靠标记头读取，不再 sed 反解
+sb_marker_get() {
+    local file="$1" key="$2"
+    [[ -n "$file" && -f "$file" ]] || return 0
+    head -n 20 -- "$file" 2>/dev/null | sed -n "s/^# ${key}=//p" | head -n 1
+}
+
+sb_has_marker() {
+    local file="$1"
+    [[ -f "$file" ]] || return 1
+    grep -qx '# managed_by=sing-box' "$file" 2>/dev/null
+}
+
+sb_sub_fragment() {
+    local dir
+    dir="$(sb_nginx_server_dir)" || return 1
+    printf '%s/%s\n' "$dir" "$SB_FRAGMENT_NAME"
+}
+
+# 端口检测：ss → netstat → lsof → /proc/net/tcp（BusyBox 兼容）
+sb_port_listening() {
+    local p="$1" hex file
+    if command_exists ss; then
+        if ss -lnt 2>/dev/null | awk 'NR > 1 { print $4 }' | grep -qE "(^|:)${p}$"; then
+            return 0
+        fi
+    fi
+    if command_exists netstat; then
+        if netstat -lnt 2>/dev/null | awk 'NR > 2 { print $4 }' | grep -qE "(^|:)${p}$"; then
+            return 0
+        fi
+    fi
+    if command_exists lsof; then
+        if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    hex="$(printf '%04X' "$p" 2>/dev/null)"
+    [[ -n "$hex" ]] || return 1
+    for file in /proc/net/tcp /proc/net/tcp6; do
+        [[ -r "$file" ]] || continue
+        if awk -v hex="$hex" 'NR > 1 { split($2, a, ":"); if (toupper(a[2]) == hex && $4 == "0A") { found = 1 } } END { exit !found }' "$file"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 片段目录里是否已有 server 监听该端口（可排除自有片段）
+sb_port_in_nginx() {
+    local dir="$1" port="$2" skip="${3:-}" f
+    [[ -n "$dir" && -d "$dir" ]] || return 1
+    for f in "$dir"/*.conf; do
+        [[ -f "$f" ]] || continue
+        [[ -n "$skip" && "$f" == "$skip" ]] && continue
+        if grep -qE "^[[:space:]]*listen[[:space:]]+([^;]*:)?${port}[[:space:];]" "$f" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+sb_pick_free_port() {
+    local dir="$1"
+    shift
+    local p exclude i=0
+    while (( i < 200 )); do
+        i=$((i + 1))
+        p="$(shuf -i 2000-65000 -n 1 2>/dev/null)"
+        [[ -n "$p" ]] || p=$(( (RANDOM % 60000) + 2000 ))
+        case "$p" in 80|443) continue ;; esac
+        for exclude in "$@"; do
+            [[ -n "$exclude" && "$exclude" == "$p" ]] && { p=""; break; }
+        done
+        [[ -n "$p" ]] || continue
+        sb_port_listening "$p" && continue
+        sb_port_in_nginx "$dir" "$p" && continue
+        printf '%s\n' "$p"
+        return 0
+    done
+    return 1
+}
+
+# C3 + C5 片段模板：标记头 + 独占端口
+sb_render_fragment() {
+    local port="$1" password="$2" dedicated="${3:-1}"
+    cat <<EOF
+# managed_by=sing-box
+# listen_port=${port}
+# server_names=_
+# sub_path=${password}
+# dedicated_port=${dedicated}
+server {
+    listen ${port};
+    listen [::]:${port};
+    server_name _;
+
+    add_header X-Frame-Options DENY;
+    add_header X-Content-Type-Options nosniff;
+    add_header X-XSS-Protection "1; mode=block";
+
+    location = /${password} {
+        alias ${work_dir}/sub.txt;
+        default_type 'text/plain; charset=utf-8';
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+        add_header Pragma "no-cache";
+        add_header Expires "0";
+    }
+
+    location / { return 404; }
+
+    location ~ /\\. {
+        deny all;
+        access_log off;
+        log_not_found off;
+    }
+}
+EOF
+}
+
+# C7 生效验证所需：master 是否运行、error_log 位置、日志基线行数
+sb_nginx_master_running() {
+    local pidf pid
+    pidf="$("$SB_NGINX_BIN" -T 2>/dev/null | awk '/^[[:space:]]*pid[[:space:]]/ { print $2; exit }')"
+    [[ -n "$pidf" ]] || pidf=/run/nginx.pid
+    [[ -r "$pidf" ]] || return 1
+    pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
+    [[ -n "$pid" ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    return 0
+}
+
+sb_nginx_error_log() {
+    local p
+    p="$("$SB_NGINX_BIN" -T 2>/dev/null | awk '/^[[:space:]]*error_log[[:space:]]/ { print $2; exit }')"
+    if [[ -z "$p" ]]; then
+        printf '%s\n' /var/log/nginx/error.log
+    else
+        case "$p" in
+            /*) printf '%s\n' "$p" ;;
+            *)  printf '%s\n' "/var/log/nginx/$p" ;;
+        esac
+    fi
+}
+
+sb_nginx_log_lines() {
+    local log
+    log="$(sb_nginx_error_log)"
+    if [[ -n "$log" && -r "$log" ]]; then
+        wc -l < "$log" | tr -dc '0-9'
+        printf '\n'
+    else
+        printf '0\n'
+    fi
+}
+
+sb_nginx_reload() {
+    if sb_nginx_master_running; then
+        "$SB_NGINX_BIN" -s reload 2>/dev/null && return 0
+        return 1
+    fi
+    if command_exists rc-service; then
+        rc-service nginx start >/dev/null 2>&1 && return 0
+    elif command_exists systemctl; then
+        systemctl start nginx >/dev/null 2>&1 && return 0
+    elif command_exists service; then
+        service nginx start >/dev/null 2>&1 && return 0
+    fi
+    "$SB_NGINX_BIN" >/dev/null 2>&1
+}
+
+sb_nginx_verify() {
+    local port="${1:-}" op="${2:-write}" log lines delay i
+    sb_nginx_master_running || return 1
+    # reload 是异步信号：新端口的监听需要等待出现，不能立刻判定失败
+    if [[ "$op" == "write" && -n "$port" ]]; then
+        delay="0.1"
+        sleep 0.1 2>/dev/null || delay="1"
+        for ((i = 0; i < 20; i++)); do
+            sb_port_listening "$port" && break
+            sleep "$delay" 2>/dev/null || sleep 1
+        done
+        sb_port_listening "$port" || return 1
+    fi
+    log="$(sb_nginx_error_log)"
+    if [[ -n "$log" && -r "$log" ]]; then
+        lines="${SB_VERIFY_LOG_LINES:-0}"
+        if tail -n "+$((lines + 1))" "$log" 2>/dev/null | grep -qE 'bind\(\) to .* failed|Address already in use'; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+sb_nginx_restore_fragment() {
+    local target="$1" bak="${2:-}"
+    if [[ -n "$bak" && -f "$bak" ]]; then
+        cp -a "$bak" "$target" 2>/dev/null || return 1
+    else
+        rm -f "$target" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 锁内动作：原子落盘/删除自有片段 → nginx -t → reload → 生效验证 → 失败只回滚自己
+sb_nginx_apply_locked() {
+    local target="${SB_APPLY_TARGET:-}" content="${SB_APPLY_CONTENT:-}"
+    local bak="${SB_APPLY_BAK:-}" op="${SB_APPLY_OP:-write}" port="${SB_APPLY_PORT:-}"
+    local out tmp
+    [[ -n "$target" ]] || { red "内部错误：缺少片段目标路径"; return 1; }
+    if [[ "$op" == "remove" ]]; then
+        rm -f "$target" || return 1
+    else
+        [[ -f "$content" ]] || { red "内部错误：缺少片段内容"; return 1; }
+        tmp="$(mktemp "${target}.XXXXXX")" || return 1
+        if ! cp "$content" "$tmp" || ! chmod 644 "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+        if ! mv -f "$tmp" "$target"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if ! out="$("$SB_NGINX_BIN" -t 2>&1)"; then
+        red "nginx 配置校验失败，已恢复本篇片段（其他配置不受影响）："
+        printf '%s\n' "$out" | sed 's/^/    /'
+        sb_nginx_restore_fragment "$target" "$bak"
+        return 1
+    fi
+    [[ "${SB_SKIP_RELOAD:-0}" == "1" ]] && return 0
+    if ! sb_nginx_reload; then
+        red "nginx 重载失败，已恢复本篇片段"
+        sb_nginx_restore_fragment "$target" "$bak"
+        sb_nginx_reload >/dev/null 2>&1 || true
+        return 1
+    fi
+    [[ "${SB_SKIP_VERIFY:-0}" == "1" ]] && return 0
+    if ! sb_nginx_verify "$port" "$op"; then
+        red "nginx 重载未生效（端口未监听或出现 bind 错误），已恢复本篇片段"
+        sb_nginx_restore_fragment "$target" "$bak"
+        sb_nginx_reload >/dev/null 2>&1 || true
+        return 1
+    fi
+    return 0
+}
+
+# C4 互斥入口：优先 flock --close（reload 也在锁内）；否则锁内校验、锁外 reload
+sb_nginx_apply() {
+    local target="$1" content="${2:-}" op="${3:-write}" dir bak rc=0
+    dir="$(dirname -- "$target")"
+    mkdir -p "$SB_BACKUP_DIR" || return 1
+    bak="${SB_BACKUP_DIR}/$(basename -- "$target").$(date +%Y%m%d%H%M%S).$$.bak"
+    if [[ -f "$target" ]]; then
+        cp -a "$target" "$bak" || return 1
+    fi
+    SB_APPLY_TARGET="$target"
+    SB_APPLY_CONTENT="$content"
+    SB_APPLY_BAK="$bak"
+    SB_APPLY_OP="$op"
+    SB_APPLY_PORT="$(sb_marker_get "$content" listen_port)"
+    SB_VERIFY_LOG_LINES="$(sb_nginx_log_lines)"
+    export SB_APPLY_TARGET SB_APPLY_CONTENT SB_APPLY_BAK SB_APPLY_OP SB_APPLY_PORT SB_VERIFY_LOG_LINES
+    export SB_NGINX_BIN SB_NGINX_CONF
+
+    if command_exists flock && flock --help 2>&1 | grep -q -- '--close'; then
+        local script
+        script="$(declare -f command_exists red yellow green sb_nginx_restore_fragment \
+            sb_nginx_reload sb_nginx_verify sb_port_listening sb_nginx_master_running \
+            sb_nginx_error_log sb_nginx_apply_locked)"
+        script="${script}"$'\n''sb_nginx_apply_locked'
+        flock -x --close "$dir" bash -c "$script" || rc=$?
+    elif command_exists flock; then
+        local fd
+        exec {fd}<"$dir" || return 1
+        if ! flock -x "$fd"; then
+            exec {fd}<&-
+            return 1
+        fi
+        SB_SKIP_RELOAD=1 sb_nginx_apply_locked || rc=$?
+        exec {fd}<&-
+        if (( rc == 0 )); then
+            if ! sb_nginx_reload; then
+                sb_nginx_restore_fragment "$target" "$bak"
+                rc=1
+            elif ! sb_nginx_verify "$SB_APPLY_PORT" "$op"; then
+                sb_nginx_restore_fragment "$target" "$bak"
+                sb_nginx_reload >/dev/null 2>&1 || true
+                rc=1
+            fi
+        fi
+    else
+        yellow "未找到 flock：与其他配置管理器并发写入存在风险，建议安装 util-linux。"
+        sb_nginx_apply_locked || rc=$?
+    fi
+    return "$rc"
+}
+
+# 只读自检：核对共存契约各项是否成立，不做任何修改
+sb_self_check() {
+    local dir owner frag port lock_mode rc=0
+    printf '%-28s %s\n' 'nginx 主配置' "$SB_NGINX_CONF"
+    if command_exists nginx; then
+        printf '%-28s %s\n' 'nginx 版本' "$(nginx -v 2>&1 | sed 's/^nginx version: //')"
+        if nginx -t >/dev/null 2>&1; then
+            printf '%-28s %s\n' 'nginx -t' '通过'
+        else
+            printf '%-28s %s\n' 'nginx -t' "失败：$(nginx -t 2>&1 | tail -1)"
+            rc=1
+        fi
+    else
+        printf '%-28s %s\n' 'nginx' '未安装'
+        return 1
+    fi
+    owner="$(sb_nginx_owner)"
+    printf '%-28s %s\n' '所有权' "$owner（$(sb_nginx_owner_label "$owner")）"
+    if dir="$(sb_nginx_server_dir)"; then
+        printf '%-28s %s\n' 'server 片段目录' "$dir"
+    else
+        printf '%-28s %s\n' 'server 片段目录' '无法从主配置推导（订阅不会生效）'
+        return 1
+    fi
+    if sb_nginx_include_ok "$dir"; then
+        printf '%-28s %s\n' '目录已被 include' yes
+    else
+        printf '%-28s %s\n' '目录已被 include' 'no（需要手工或在 sb 所有权下补 include）'
+        rc=1
+    fi
+    if command_exists flock && flock --help 2>&1 | grep -q -- '--close'; then
+        lock_mode="flock --close（写配置+nginx -t+reload 全程互斥）"
+    elif command_exists flock; then
+        lock_mode="flock（锁内校验、锁外 reload）"
+    else
+        lock_mode="无 flock（并发写入有风险）"
+    fi
+    printf '%-28s %s\n' '互斥方式' "$lock_mode"
+    if sb_nginx_master_running; then
+        printf '%-28s %s\n' 'nginx master' '运行中'
+    else
+        printf '%-28s %s\n' 'nginx master' '未运行/无法确认'
+        rc=1
+    fi
+    frag="$(sb_sub_fragment)" || { printf '%-28s %s\n' '订阅片段' '无法定位'; return 1; }
+    if [[ -f "$frag" ]]; then
+        printf '%-28s %s\n' '订阅片段' "$frag"
+        printf '%-28s %s\n' '片段标记' "$(sb_marker_get "$frag" listen_port)/$(sb_marker_get "$frag" sub_path)"
+        port="$(sb_marker_get "$frag" listen_port)"
+        if [[ -n "$port" ]] && sb_port_listening "$port"; then
+            printf '%-28s %s\n' '订阅端口' "$port（监听中）"
+        else
+            printf '%-28s %s\n' '订阅端口' "${port:-未知}（未监听）"
+            rc=1
+        fi
+        if sb_port_in_nginx "$dir" "${port:-0}" "$frag"; then
+            printf '%-28s %s\n' '端口独占' 'no（同端口还有其他 server 配置）'
+            rc=1
+        else
+            printf '%-28s %s\n' '端口独占' yes
+        fi
+    else
+        printf '%-28s %s\n' '订阅片段' "未启用（${frag} 不存在）"
+    fi
+    printf '%-28s %s\n' '自检结论' "$([[ $rc -eq 0 ]] && echo '通过' || echo '存在需处理项（见上）')"
+    return $rc
+}
+
 # 根据系统类型安装、卸载依赖
 manage_packages() {
     if [ $# -lt 2 ]; then
@@ -80,25 +574,30 @@ manage_packages() {
     action=$1
     shift
 
-    # 首次安装更新系统
+    # 首次安装只刷新软件源索引（禁止全系统 upgrade，见共存契约 C8）
     if [ "$action" == "install" ] && [ ! -d "$work_dir" ]; then
-        yellow "正在更新系统软件包...\n"
+        yellow "正在刷新软件源索引（不执行全系统升级）...\n"
         if command_exists apt; then
-            DEBIAN_FRONTEND=noninteractive apt update -y && DEBIAN_FRONTEND=noninteractive apt upgrade -y
+            DEBIAN_FRONTEND=noninteractive apt update -y >/dev/null 2>&1
         elif command_exists dnf; then
-            dnf update -y
+            dnf makecache -y >/dev/null 2>&1
         elif command_exists yum; then
-            yum update -y
+            yum makecache -y >/dev/null 2>&1
         elif command_exists apk; then
-            apk update && apk upgrade
+            apk update >/dev/null 2>&1
         else
             yellow "Unknown system!\n"
         fi
-        green "finished updated system\n"
+        green "软件源索引已刷新（未升级任何已装软件，避免改动 Nginx-X 管理的 nginx）\n"
     fi
 
     for package in "$@"; do
         if [ "$action" == "install" ]; then
+            # 共存契约 C1/C6：Nginx-X 管理的 nginx 由它负责版本，本脚本只复用
+            if [ "$package" == "nginx" ] && [ "$(sb_nginx_owner)" == "nx" ]; then
+                green "检测到 Nginx-X 管理的 nginx，复用现有安装（不改动版本）\n"
+                continue
+            fi
             if command_exists "$package"; then
                 green "${package} already installed"
                 continue
@@ -115,6 +614,11 @@ manage_packages() {
             else
                 red "Unknown system!"
                 return 1
+            fi
+            # 记录 nginx 归属，供卸载/共存判定使用（不清空既有标记）
+            if [ "$package" == "nginx" ]; then
+                mkdir -p "$work_dir" 2>/dev/null || true
+                touch "${work_dir}/${SB_OWN_MARKER}" 2>/dev/null || true
             fi
         elif [ "$action" == "uninstall" ]; then
             if ! command_exists "$package"; then
@@ -592,85 +1096,81 @@ EOF
     yellow "\n==========================================================================================\n"
 }
 
-# nginx订阅配置
+# nginx订阅配置（共存：只写自己的片段，不改主配置、不停服务）
 add_nginx_conf() {
     if ! command_exists nginx; then
         red "nginx未安装,无法配置订阅服务"
         return 1
-    else
-        manage_service "nginx" "stop" > /dev/null 2>&1
-        pkill nginx > /dev/null 2>&1
     fi
 
-    mkdir -p /etc/nginx/conf.d
-    [[ -f "/etc/nginx/conf.d/sing-box.conf" ]] && cp /etc/nginx/conf.d/sing-box.conf /etc/nginx/conf.d/sing-box.conf.bak.sb
+    local config_dir owner fragment content port password_now dedicated=1
+    if ! config_dir="$(sb_nginx_server_dir)"; then
+        red "无法从 ${SB_NGINX_CONF} 推导 nginx 的 server 片段目录。"
+        yellow "请确认 nginx.conf 中存在 include /etc/nginx/{conf.d,http.d}/*.conf 之类的 server 片段目录。"
+        return 1
+    fi
+    mkdir -p "$config_dir" || return 1
+    owner="$(sb_nginx_owner)"
+    fragment="${config_dir}/${SB_FRAGMENT_NAME}"
 
-    cat > /etc/nginx/conf.d/sing-box.conf << EOF
-server {
-    listen $nginx_port;
-    listen [::]:$nginx_port;
-    server_name _;
+    port="${nginx_port:-}"
+    [[ -n "$port" ]] || port="$(cat "${work_dir}/nginx-port" 2>/dev/null)"
+    [[ -n "$port" ]] || port="$(sb_marker_get "$fragment" listen_port)"
+    if [[ -z "$port" ]]; then
+        port="$(sb_pick_free_port "$config_dir" "${vless_port:-0}" "${tuic_port:-0}" "${hy2_port:-0}")" || {
+            red "找不到可用的订阅端口"
+            return 1
+        }
+    fi
+    password_now="${password:-}"
+    [[ -n "$password_now" ]] || password_now="$(sb_marker_get "$fragment" sub_path)"
+    if [[ -z "$password_now" ]]; then
+        password_now="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
+    fi
 
-    add_header X-Frame-Options DENY;
-    add_header X-Content-Type-Options nosniff;
-    add_header X-XSS-Protection "1; mode=block";
-
-    location = /$password {
-        alias /etc/sing-box/sub.txt;
-        default_type 'text/plain; charset=utf-8';
-        add_header Cache-Control "no-cache, no-store, must-revalidate";
-        add_header Pragma "no-cache";
-        add_header Expires "0";
-    }
-
-    location / { return 404; }
-
-    location ~ /\. {
-        deny all;
-        access_log off;
-        log_not_found off;
-    }
-}
-EOF
-
-    if [ -f "/etc/nginx/nginx.conf" ]; then
-        cp /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak.sb > /dev/null 2>&1
-        sed -i -e '15{/include \/etc\/nginx\/modules\/\*\.conf/d;}' \
-               -e '18{/include \/etc\/nginx\/conf\.d\/\*\.conf/d;}' /etc/nginx/nginx.conf > /dev/null 2>&1
-        if ! grep -q "include.*conf.d" /etc/nginx/nginx.conf; then
-            http_end_line=$(grep -n "^}" /etc/nginx/nginx.conf | tail -1 | cut -d: -f1)
-            [ -n "$http_end_line" ] && sed -i "${http_end_line}i \    include /etc/nginx/conf.d/*.conf;" /etc/nginx/nginx.conf > /dev/null 2>&1
+    # C5 端口独占：站点常用端口与已被其他 server 占用的端口默认拒绝
+    if [[ "${SB_ALLOW_SHARED_PORT:-0}" == "1" ]]; then
+        dedicated=0
+        yellow "已显式允许共享端口（SB_ALLOW_SHARED_PORT=1）：Nginx-X 的仅域名访问会自动避让本端口。"
+    else
+        if [[ "$port" == "80" || "$port" == "443" ]]; then
+            yellow "订阅端口 ${port} 属于站点常用端口，自动改用独立端口。"
+            port="$(sb_pick_free_port "$config_dir" "${vless_port:-0}" "${tuic_port:-0}" "${hy2_port:-0}")" || {
+                red "找不到可用的订阅端口"
+                return 1
+            }
         fi
-    else
-        cat > /etc/nginx/nginx.conf << 'EOF'
-user nginx;
-worker_processes auto;
-error_log /var/log/nginx/error.log;
-pid /run/nginx.pid;
-
-events { worker_connections 1024; }
-
-http {
-    include       /etc/nginx/mime.types;
-    default_type  application/octet-stream;
-    sendfile        on;
-    keepalive_timeout  65;
-    include /etc/nginx/conf.d/*.conf;
-}
-EOF
-    fi
-
-    if nginx -t > /dev/null 2>&1; then
-        nginx -s reload > /dev/null 2>&1 || start_nginx > /dev/null 2>&1
-        green "nginx订阅配置已加载"
-    else
-        yellow "nginx配置检测失败，尝试重启..."
-        restart_nginx > /dev/null 2>&1
-        if [ $? -ne 0 ]; then
-            [[ -f "/etc/nginx/nginx.conf.bak.sb" ]] && cp "/etc/nginx/nginx.conf.bak.sb" /etc/nginx/nginx.conf > /dev/null 2>&1
-            restart_nginx > /dev/null 2>&1
+        if sb_port_in_nginx "$config_dir" "$port" "$fragment"; then
+            yellow "端口 ${port} 已被同一 nginx 的其他 server 占用（可能来自 Nginx-X），自动改用独立端口。"
+            port="$(sb_pick_free_port "$config_dir" "${vless_port:-0}" "${tuic_port:-0}" "${hy2_port:-0}")" || {
+                red "找不到可用的订阅端口"
+                return 1
+            }
         fi
     fi
+    nginx_port="$port"
+    printf '%s\n' "$port" > "${work_dir}/nginx-port" 2>/dev/null || true
+    if command -v allow_port >/dev/null 2>&1; then
+        allow_port "$port/tcp" > /dev/null 2>&1
+    fi
+
+    if ! sb_nginx_ensure_include "$config_dir" "$owner"; then
+        return 1
+    fi
+
+    content="$(mktemp /tmp/sb-nginx-frag-XXXXXX)" || return 1
+    if ! sb_render_fragment "$port" "$password_now" "$dedicated" > "$content"; then
+        rm -f "$content"
+        return 1
+    fi
+    if ! sb_nginx_apply "$fragment" "$content"; then
+        rm -f "$content"
+        red "订阅配置未生效（已回滚，其他站点不受影响）"
+        return 1
+    fi
+    rm -f "$content"
+    green "nginx订阅配置已加载（管理方: $(sb_nginx_owner_label "$owner")，片段: ${fragment}，端口: ${port}）"
+    return 0
 }
 
 # 从已安装配置中获取UUID
@@ -734,12 +1234,23 @@ restart_argo()   { manage_service "argo" "restart"; }
 start_nginx()    { manage_service "nginx" "start"; }
 restart_nginx()  { manage_service "nginx" "restart"; }
 
-# 卸载 sing-box（交互式）
+# 卸载 sing-box（交互式；按共存契约 C6 默认保留 nginx）
 uninstall_singbox() {
     reading "确定要卸载 sing-box 吗? (y/n): " choice
     case "${choice}" in
         y|Y)
             yellow "正在卸载 sing-box"
+            local frag owner
+            frag="$(sb_sub_fragment 2>/dev/null || true)"
+            owner="$(sb_nginx_owner)"
+            # 先停用自己的订阅片段：只删片段 + reload，绝不停 nginx 服务
+            if [[ -n "$frag" && -f "$frag" ]]; then
+                if sb_nginx_apply "$frag" "" remove; then
+                    green "已停用订阅片段：${frag}"
+                else
+                    yellow "订阅片段停用失败，请手工检查：${frag}"
+                fi
+            fi
             if command_exists rc-service; then
                 rc-service sing-box stop; rc-service argo stop
                 rm -f /etc/init.d/sing-box /etc/init.d/argo
@@ -751,14 +1262,24 @@ uninstall_singbox() {
             fi
             rm -rf "${work_dir}" || true
             rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/argo.service
-            rm -f /etc/nginx/conf.d/sing-box.conf
 
-            reading "\n是否卸载 Nginx？${green}(卸载请输入 ${yellow}y${re} ${green}回车将跳过卸载Nginx) (y/n): ${re}" choice
-            case "${choice}" in
-                y|Y) manage_packages uninstall nginx ;;
-                *)   yellow "取消卸载Nginx\n\n" ;;
-            esac
-            green "\nsing-box 卸载成功\n\n" && exit 0
+            if command_exists nginx; then
+                reading "\n是否卸载 Nginx？${green}(回车保留；输入 ${yellow}y${re} ${green}卸载，Nginx-X 管理的 nginx 会被拒绝)${re} (y/n): " choice
+                case "${choice}" in
+                    y|Y)
+                        if [[ "$owner" == "sb" ]]; then
+                            manage_packages uninstall nginx
+                        else
+                            red "\nnginx 由 $(sb_nginx_owner_label "$owner")，按共存契约拒绝在此卸载。"
+                            yellow "如需卸载，请使用对应管理工具（例如 Nginx-X 的卸载菜单）。\n"
+                        fi
+                        ;;
+                    *) yellow "\n已保留 Nginx（网站继续服务）\n" ;;
+                esac
+            else
+                yellow "Nginx 未安装，跳过。"
+            fi
+            green "\nsing-box 卸载成功（Nginx 与网站配置按共存契约保留）\n\n" && exit 0
             ;;
         *) purple "已取消卸载操作\n\n" ;;
     esac
@@ -807,15 +1328,26 @@ auto_install() {
     fi
 
     sleep 5
-    get_info
+    # 先落订阅片段（可能因端口冲突改端口），再生成订阅链接，避免链接用旧端口
     add_nginx_conf
+    get_info
     create_shortcut
     green "\nsing-box 安装完成\n"
 }
 
-# 无交互静默卸载（-u 参数），含 nginx
+# 无交互静默卸载（-u 参数）：按共存契约 C6 保留 nginx 与网站配置
 auto_uninstall() {
     green "开始无交互式卸载sing-box..."
+
+    local frag
+    frag="$(sb_sub_fragment 2>/dev/null || true)"
+    if [[ -n "$frag" && -f "$frag" ]]; then
+        if sb_nginx_apply "$frag" "" remove >/dev/null 2>&1; then
+            green "已停用订阅片段：${frag}"
+        else
+            yellow "订阅片段停用失败，请手工检查：${frag}"
+        fi
+    fi
 
     if command_exists rc-service; then
         rc-service sing-box stop  > /dev/null 2>&1
@@ -837,22 +1369,11 @@ auto_uninstall() {
     rm -f /usr/bin/sb
 
     if command_exists nginx; then
-        if command_exists rc-service; then
-            rc-service nginx stop   > /dev/null 2>&1
-            rc-update del nginx default > /dev/null 2>&1
-        elif command_exists systemctl; then
-            systemctl stop    nginx > /dev/null 2>&1
-            systemctl disable nginx > /dev/null 2>&1
-        fi
-        rm -f /etc/nginx/conf.d/sing-box.conf
-        manage_packages uninstall nginx
-        [ -f /etc/nginx/nginx.conf.bak.sb ] && \
-            mv /etc/nginx/nginx.conf.bak.sb /etc/nginx/nginx.conf > /dev/null 2>&1
-    else
-        yellow "nginx 未安装，跳过卸载 nginx。"
+        yellow "已按共存契约保留 Nginx：不卸载 nginx 包、不回滚 nginx.conf，网站继续服务。"
+        yellow "如需卸载 Nginx，请使用 Nginx-X 等管理工具的卸载菜单。"
     fi
 
-    green "\nsing-box 及 nginx 已完全卸载!\n"
+    green "\nsing-box 已卸载（Nginx 与网站配置保留）\n"
 }
 
 # 变更配置
@@ -1255,67 +1776,96 @@ disable_open_sub() {
     clear; echo ""
     green "=== 管理节点订阅 ===\n"
     skyblue "------------"
-    green "1. 关闭节点订阅"
+    green "1. 关闭节点订阅（只停片段，不停 nginx）"
     skyblue "------------"
     green "2. 开启节点订阅"
     skyblue "------------"
     green "3. 更换订阅端口"
     skyblue "------------"
-    green "4. 重启订阅服务"
+    green "4. 重载订阅配置（不重启 nginx）"
     skyblue "------------"
     purple "0. 返回主菜单"
     skyblue "------------"
     reading "请输入选择: " choice
     case "${choice}" in
         1)
-            if command -v nginx &>/dev/null; then
-                if command_exists rc-service 2>/dev/null; then
-                    rc-service nginx status | grep -q "started" && rc-service nginx stop || red "nginx not running"
-                else
-                    [ "$(systemctl is-active nginx)" = "active" ] && systemctl stop nginx || red "nginx not running"
-                fi
-            else
+            local frag
+            frag="$(sb_sub_fragment 2>/dev/null || true)"
+            if [[ -z "$frag" ]]; then
                 yellow "Nginx is not installed"
+            elif [[ ! -f "$frag" ]]; then
+                yellow "订阅当前未开启（未找到 ${frag}）"
+            elif sb_nginx_apply "$frag" "" remove; then
+                green "\n已关闭节点订阅（仅停用片段，nginx 与其余站点继续服务）\n"
+            else
+                red "关闭订阅失败，已回滚"
             fi
-            green "\n已关闭节点订阅\n"
             ;;
         2)
             server_ip=$(get_realip)
             password=$(tr -dc A-Za-z < /dev/urandom | head -c 32)
-            sed -i "s|\(location = /\)[^ ]*|\1$password|" /etc/nginx/conf.d/sing-box.conf
-            sub_port=$(grep -E 'listen [0-9]+;' "/etc/nginx/conf.d/sing-box.conf" | awk '{print $2}' | sed 's/;//' | head -1)
-            start_nginx
-            local link
-            [ "$sub_port" -eq 80 ] 2>/dev/null && link="http://$server_ip/$password" || link="http://$server_ip:$sub_port/$password"
+            nginx_port="$(sb_marker_get "$(sb_sub_fragment 2>/dev/null || true)" listen_port)"
+            if ! add_nginx_conf; then
+                red "开启订阅失败"
+                return 1
+            fi
+            local link sub_port
+            sub_port="$(sb_marker_get "$(sb_sub_fragment 2>/dev/null || true)" listen_port)"
+            [ -z "$sub_port" ] && sub_port="$nginx_port"
+            if [ "${sub_port:-0}" -eq 80 ] 2>/dev/null; then
+                link="http://$server_ip/$password"
+            else
+                link="http://$server_ip:$sub_port/$password"
+            fi
             green "\n已开启节点订阅\n新的节点订阅链接：$link\n"
             ;;
         3)
+            local sub_port frag3 dir3
             reading "请输入新的订阅端口(1-65535,直接回车随机生成):" sub_port
-            [ -z "$sub_port" ] && sub_port=$(shuf -i 2000-65000 -n 1)
-            until [[ -z $(lsof -iTCP:"$sub_port" -sTCP:LISTEN -t) ]]; do
-                echo -e "${red}端口 $sub_port 已被占用${re}"
-                reading "请输入新的订阅端口(1-65535):" sub_port
-                [[ -z $sub_port ]] && sub_port=$(shuf -i 2000-65000 -n 1)
-            done
-            green "新的订阅端口为：${purple}${sub_port}${re}"
-            [ -f "/etc/nginx/conf.d/sing-box.conf" ] && \
-                cp "/etc/nginx/conf.d/sing-box.conf" "/etc/nginx/conf.d/sing-box.conf.bak.$(date +%Y%m%d)"
-            sed -i 's/listen [0-9]\+;/listen '$sub_port';/g' "/etc/nginx/conf.d/sing-box.conf"
-            sed -i 's/listen \[::\]:[0-9]\+;/listen [::]:'$sub_port';/g' "/etc/nginx/conf.d/sing-box.conf"
-            path=$(sed -n 's|.*location = /\([^ ]*\).*|\1|p' "/etc/nginx/conf.d/sing-box.conf")
-            server_ip=$(get_realip)
-            allow_port $sub_port/tcp > /dev/null 2>&1
-            if nginx -t > /dev/null 2>&1; then
-                nginx -s reload > /dev/null 2>&1 || restart_nginx
-                green "\n订阅端口更换成功\n新的订阅链接为：${purple}http://${server_ip}:${sub_port}/${path}${re}\n"
-            else
-                red "nginx配置测试失败，正在恢复..."
-                latest_backup=$(ls -t /etc/nginx/conf.d/sing-box.conf.bak.* 2>/dev/null | head -1)
-                [ -n "$latest_backup" ] && cp "$latest_backup" "/etc/nginx/conf.d/sing-box.conf"
+            dir3="$(sb_nginx_server_dir 2>/dev/null || true)"
+            if [[ -z "$dir3" ]]; then
+                yellow "Nginx is not installed"
                 return 1
             fi
+            if [[ -z "$sub_port" ]]; then
+                sub_port="$(sb_pick_free_port "$dir3")" || { red "找不到可用的订阅端口"; return 1; }
+            fi
+            if ! [[ "$sub_port" =~ ^[0-9]+$ ]] || (( sub_port < 1 || sub_port > 65535 )); then
+                red "端口不合法"
+                return 1
+            fi
+            if (( sub_port == 80 || sub_port == 443 )); then
+                red "订阅端口需要独占，请勿使用 80/443（站点常用端口）"
+                return 1
+            fi
+            frag3="$dir3/${SB_FRAGMENT_NAME}"
+            if sb_port_listening "$sub_port"; then
+                red "端口 $sub_port 已被占用"
+                return 1
+            fi
+            if sb_port_in_nginx "$dir3" "$sub_port" "$frag3"; then
+                red "端口 $sub_port 已被同一 nginx 的其他 server 配置占用"
+                return 1
+            fi
+            nginx_port="$sub_port"
+            if ! add_nginx_conf; then
+                red "更换订阅端口失败，已回滚"
+                return 1
+            fi
+            password="$(sb_marker_get "$frag3" sub_path)"
+            server_ip=$(get_realip)
+            allow_port "$sub_port/tcp" > /dev/null 2>&1
+            green "\n订阅端口更换成功\n新的订阅链接为：${purple}http://${server_ip}:${sub_port}/${password}${re}\n"
             ;;
-        4) restart_nginx ;;
+        4)
+            if [[ ! -f "$(sb_sub_fragment 2>/dev/null || true)" ]]; then
+                yellow "订阅当前未开启，无需重载"
+            elif sb_nginx_reload; then
+                green "\n订阅配置已重载（nginx 服务未重启，站点无中断）\n"
+            else
+                red "重载失败，请检查 nginx 状态"
+            fi
+            ;;
         0) menu ;;
         *) red "无效的选项！" ;;
     esac
@@ -1484,10 +2034,16 @@ check_nodes() {
     server_ip=$(get_realip)
     local lujing sub_port base64_url
 
-    if [ -f "/etc/nginx/conf.d/sing-box.conf" ]; then
-        lujing=$(sed -n 's|.*location = /\([^ ]*\).*|\1|p' "/etc/nginx/conf.d/sing-box.conf")
-        sub_port=$(sed -n 's/^\s*listen \([0-9]\+\);/\1/p' "/etc/nginx/conf.d/sing-box.conf" | head -1)
+    local frag_n
+    frag_n="$(sb_sub_fragment 2>/dev/null || true)"
+    if [[ -n "$frag_n" && -f "$frag_n" ]]; then
+        # C3：元数据即真相；旧版无标记片段才回落到 sed 反解
+        lujing="$(sb_marker_get "$frag_n" sub_path)"
+        sub_port="$(sb_marker_get "$frag_n" listen_port)"
+        [[ -n "$lujing" ]] || lujing="$(sed -n 's|.*location = /\([^ ]*\).*|\1|p' "$frag_n")"
+        [[ -n "$sub_port" ]] || sub_port="$(sed -n 's/^[[:space:]]*listen \([0-9]\+\);/\1/p' "$frag_n" | head -1)"
     fi
+
     base64_url="http://${server_ip}:${sub_port}/${lujing}"
 
     clear; echo ""
@@ -2451,6 +3007,12 @@ menu() {
     singbox_status=$(check_singbox 2>/dev/null)
     nginx_status=$(check_nginx 2>/dev/null)
     argo_status=$(check_argo 2>/dev/null)
+    local nginx_owner_label nginx_frag_hint="" nginx_frag=""
+    nginx_owner_label="$(sb_nginx_owner_label "$(sb_nginx_owner)")"
+    if nginx_frag="$(sb_sub_fragment 2>/dev/null)"; then :; else nginx_frag=""; fi
+    if [[ -n "$nginx_frag" && -f "$nginx_frag" ]]; then
+        nginx_frag_hint="，订阅端口 $(sb_marker_get "$nginx_frag" listen_port)"
+    fi
 
     clear; echo ""
     green "Telegram群组: ${purple}https://t.me/eooceu${re}"
@@ -2458,7 +3020,7 @@ menu() {
     green "Github地址: ${purple}https://github.com/eooce/sing-box${re}\n"
     purple "=== 老王sing-box四合一安装脚本 ===\n"
     purple "---Argo 状态: ${argo_status}"
-    purple "--Nginx 状态: ${nginx_status}"
+    purple "--Nginx 状态: ${nginx_status}（管理方: ${nginx_owner_label}${nginx_frag_hint}）"
     purple "singbox 状态: ${singbox_status}\n"
     green "1. 安装sing-box"
     red   "2. 卸载sing-box"
@@ -2493,6 +3055,10 @@ case "$1" in
         auto_uninstall
         exit 0
         ;;
+    -s | --self-check)
+        sb_self_check
+        exit $?
+        ;;
     -c | --check)
         check_nodes
         exit 0
@@ -2507,9 +3073,10 @@ case "$1" in
         green "用法: [sb或脚本] [参数], 示例: sb -c(查看节点信息)"
         echo ""
         green "  -i, --install     无交互安装sing-box"
+        green "  -s, --self-check  只读自检（nginx 归属/片段目录/互斥方式/订阅端口）"
         green "  -c, --check       查看节点信息和订阅链接"
         green "  -r, --restart     重新获取argo临时隧道并更新到订阅"
-        green "  -u, --uninstall   无交互卸载sing-box（含 nginx)"
+        green "  -u, --uninstall   无交互卸载sing-box（保留 nginx 与网站配置)"
         green "  -h, --help        显示此帮助信息"
         echo ""
         green "  不带参数          进入交互式主菜单"
@@ -2542,8 +3109,8 @@ case "$1" in
                             echo "Unsupported init system"; exit 1
                         fi
                         sleep 5
-                        get_info
                         add_nginx_conf
+                        get_info
                         create_shortcut
                     fi
                     ;;
