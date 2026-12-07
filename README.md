@@ -41,9 +41,21 @@ PORT=你的端口 bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-b
 
   sb -c    查看节点信息和订阅链接
   sb -r    重新获取argo临时隧道并更新到订阅
-  sb -u    无交互卸载sing-box（含 nginx)
+  sb -u    无交互卸载sing-box（保留 nginx 与网站配置）
+  sb -s    只读自检（nginx 归属 / 片段目录 / 互斥方式 / 订阅端口）
   sb -h    显示此帮助信息
 ```
+
+### 与 Nginx-X 等 Nginx 管理工具共存
+
+本脚本只拥有自己的订阅片段（`# managed_by=sing-box`），不改写 `/etc/nginx/nginx.conf`、不重启/停止 nginx 服务：
+
+* 订阅片段目录从 `nginx.conf` 的 include 图推导（Alpine 优先 `http.d`，其余 `conf.d`）。
+* 订阅端口必须独占，默认拒绝 `80/443` 以及已被其他 server 占用的端口；确需共享时用 `SB_ALLOW_SHARED_PORT=1`（共享端口的"仅域名访问"由 Nginx-X 侧自动避让）。
+* 配置写入与 `nginx -t` 在同一把目录锁内完成（优先 `flock --close`），重载后复核端口监听与 `error.log` 中的 `bind() failed`，失败只回滚本片段。
+* "关闭节点订阅"只停用片段并重载，**不再停止整个 nginx 服务**。
+* 卸载默认**不卸载 nginx、不回滚 nginx.conf**；只有 nginx 由本脚本安装（`/etc/sing-box/.installed-by-sb`）且无 Nginx-X 时，才允许在确认后卸载。
+* 首装只刷新软件源索引，不执行全系统升级，避免改掉 Nginx-X 用 nginx.org 源安装的 nginx 版本。
 
 ## ssh综合工具箱一键脚本
 ```
