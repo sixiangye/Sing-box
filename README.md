@@ -27,12 +27,12 @@ Telegram交流反馈群组：https://t.me/eooceu
 
 ## VPS一键四协议安装脚本
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-box/main/sing-box.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/sixiangye/sing-box/main/sing-box.sh)
 ```
 ## vps带端口变量运行示列(NAT机)
 PORT=开放的端口 确保后面有3个端口可用
 ```
-PORT=你的端口 bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-box/main/sing-box.sh)
+PORT=你的端口 bash <(curl -Ls https://raw.githubusercontent.com/sixiangye/sing-box/main/sing-box.sh)
 ```
 ### 快捷指令和命令行参数
 快捷指令：sb
@@ -43,8 +43,12 @@ PORT=你的端口 bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-b
   sb -r    重新获取argo临时隧道并更新到订阅
   sb -u    无交互卸载sing-box（保留 nginx 与网站配置）
   sb -s    只读自检（nginx 归属 / 片段目录 / 互斥方式 / 订阅端口）
+  sb -n    重新应用 nginx 订阅配置（升级/修复脚本后幂等执行）
   sb -h    显示此帮助信息
 ```
+
+> **升级/修复后必须重新应用**：`sb -i` 在已安装机器上只会提示并退出，不会重建订阅片段；
+> 换用新脚本后请执行 `sb -n`（或菜单 `7 → 2`），再用 `sb -s` 确认自检全绿。
 
 ### 与 Nginx-X 等 Nginx 管理工具共存
 
@@ -56,6 +60,16 @@ PORT=你的端口 bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-b
 * "关闭节点订阅"只停用片段并重载，**不再停止整个 nginx 服务**。
 * 卸载默认**不卸载 nginx、不回滚 nginx.conf**；只有 nginx 由本脚本安装（`/etc/sing-box/.installed-by-sb`）且无 Nginx-X 时，才允许在确认后卸载。
 * 首装只刷新软件源索引，不执行全系统升级，避免改掉 Nginx-X 用 nginx.org 源安装的 nginx 版本。
+
+### 本地回归（无需真实 nginx）
+
+仓内自带端到端用例，用仿真 `nginx`/`ss`/`flock`/`systemctl` 执行**真实的共存层代码路径**（`test/fakebin` 只在测试时覆盖 PATH，不会改动系统）：
+
+```bash
+bash tests/nginx_coexist_e2e.sh     # 期望输出：RESULT: ALL CASES PASSED
+```
+
+覆盖：`nginx -T` 指令解析（pid/error_log 的**行尾分号**与缩进行）、`flock --close` 子进程的函数导出、`nginx -t` 失败与 bind 失败**只回滚自身**、历史日志不误伤、单行 `server { listen ...; }` 的端口冲突自动换端口、`-i` 已安装提示 `sb -n`、`-u` 保留 nginx 与主配置。用例只依赖 bash + 常用 coreutils，Linux/macOS 同样可跑。
 
 ## ssh综合工具箱一键脚本
 ```
