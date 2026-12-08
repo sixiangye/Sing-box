@@ -1415,6 +1415,25 @@ case "$1" in
         sb_self_check
         exit $?
         ;;
+    -n | --reapply-nginx)
+        # 已安装机器升级/修复脚本后，重新应用订阅片段（幂等，可反复执行）
+        command_exists nginx || { red "nginx 未安装，无法应用订阅配置"; exit 1; }
+        local_reapply_frag="$(sb_sub_fragment 2>/dev/null || true)"
+        if [[ -z "$local_reapply_frag" ]]; then
+            red "无法从 ${SB_NGINX_CONF} 推导 server 片段目录"
+            exit 1
+        fi
+        nginx_port="$(sb_marker_get "$local_reapply_frag" listen_port)"
+        password="$(sb_marker_get "$local_reapply_frag" sub_path)"
+        add_nginx_conf || exit 1
+        green "订阅配置已重新应用（片段：$(sb_sub_fragment)）"
+        if [[ -f "${work_dir}/url.txt" ]]; then
+            check_nodes
+        else
+            yellow "未找到节点信息文件，可用 sb -c 查看订阅链接"
+        fi
+        exit 0
+        ;;
     -c | --check)
         check_nodes
         exit 0
@@ -1430,6 +1449,7 @@ case "$1" in
         echo ""
         green "  -i, --install     无交互安装sing-box"
         green "  -s, --self-check  只读自检（nginx 归属/片段目录/互斥方式/订阅端口）"
+        green "  -n, --reapply-nginx  重新应用 nginx 订阅配置（升级/修复后幂等执行）"
         green "  -c, --check       查看节点信息和订阅链接"
         green "  -r, --restart     重新获取argo临时隧道并更新到订阅"
         green "  -u, --uninstall   无交互卸载sing-box（保留 nginx 与网站配置)"
