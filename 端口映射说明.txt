@@ -1,0 +1,45 @@
+## 结论
+
+**映射“各协议自己那个内部端口”，而且内外部端口号必须完全相同。** 订阅端口只是其中一个可选映射。
+
+## 默认安装（`PORT=X`）需要映射的端口
+
+| 外部→内部 | 协议 | 类型 | 必映射 |
+|---|---|---|---|
+| `X` → `X` | vless + reality | **TCP** | ✅ |
+| `X+1` → `X+1` | 订阅（nginx） | **TCP** | ⭕ 仅当要从公网拉订阅 |
+| `X+2` → `X+2` | tuic5 | **UDP** | ✅ |
+| `X+3` → `X+3` | hysteria2 | **UDP** | ✅ |
+| — | vmess-ws（Argo） | — | ❌ **不用映射**（本机 8001 只给 cloudflared 连，对外是 Cloudflare 443 出站） |
+
+端口由脚本按 `vless_port` 连号推导：[sing-box.sh:823-825](Sing-box-main/sing-box.sh#L823-L825)（`nginx=vless+1`、`tuic=+2`、`hy2=+3`）。README 也写了 NAT 用法要求“**确保后面有 3 个端口可用**”（[README.md:32-35](Sing-box-main/README.md#L32-L35)）。
+
+额外协议（菜单后加）各自加映射：anytls `TCP at_port`、socks5 `TCP+UDP sk_port`、ss2022 `TCP+UDP ss_port`。
+
+## 三条硬性约束（最容易踩）
+
+1. **内外端口号必须一致**：节点链接里写死的端口就是内部监听端口（`vless://…@IP:vless_port`、`hysteria2://…:hy2_port` 等），脚本**没有**“外部端口→内部端口”转换能力。所以：
+   - Docker 只能 `-p X:X`、`-p X+2:X+2` …，不能 `-p 20000:10001`；
+   - 云 NAT/端口面板的“映射端口”也必须等于内部端口；
+   - 若面板强制“外部 20000 → 内部 10001”，只能手工改 `inbounds.json` + `url.txt`，或直接改脚本的端口变量（非开箱即用）。
+2. **协议类型别弄反**：`tuic`/`hysteria2` 是 **UDP**，多数 NAT 面板默认只加 TCP，必须逐条显式加 UDP；`vless` 与订阅是 TCP。
+3. **端口要连续可用**：NAT 只给你 1 个端口时，`+1/+2/+3` 用不了。此时要么只保留 vless（删掉 tuic/hy2、不映射订阅），要么让面板给你一个连续端口段（如 `20000-20003`）。
+
+## 特殊场景
+
+- **端口跳跃（hysteria2）**：宿主机用 DNAT 把 `min-max` 整段 UDP 转到 hy2 端口（[sing-box.sh:1639-1640](Sing-box-main/sing-box.sh#L1639-L1640)），但脚本不会替你在 NAT/云安全组加映射。所以要在 NAT 面板把整段 UDP 映射进来（能加端口段才行），否则跳跃在公网侧不通。
+- **Docker 部署**：建议 `--network host`（QUIC/UDP、端口跳跃 DNAT、`allow_port` 写入宿主机 iptables 才都正常）；用 bridge 时必须同号 `-p`，且跳跃区间也要逐段映射。
+- **订阅端口被自动改掉的情况**：共存层里若 `X+1` 为 80/443 或已被 nginx 站点占用，`add_nginx_conf` 会自动换一个随机端口并写入 `/etc/sing-box/nginx-port`（[sing-box.sh:1191-1226](Sing-box-main/sing-box.sh#L1191-L1226)）——这时你在 NAT 面板按 `X+1` 预设的映射就对不上了。规避：安装前确认 `X+1` 空闲，或先跑 `sb -s` 看实际订阅端口，再按实际端口映射。
+
+## 验证映射是否生效
+
+映射 + 宿主机放行（脚本安装时已自动 `allow_port` 这 4 个端口，[:832](Sing-box-main/sing-box.sh#L832)）之后：
+
+```bash
+# TCP（vless / 订阅）
+nc -vz <公网IP> X
+curl -sS "http://<公网IP>:X+1/<密码>" | head -c 40
+# UDP（tuic/hysteria2）— nc -u 不可靠，用客户端实测或用 hysteria2 客户端跑一下
+```
+
+一句话记忆：**订阅是 TCP 的“地址簿”，vless 是 TCP 的“通道”，tuic/hy2 是 UDP 的“通道”，Argo 的 vmess 不需要你映射任何端口。**
