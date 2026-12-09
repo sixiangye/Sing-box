@@ -86,6 +86,15 @@ SB_FRAGMENT_NAME="sing-box.conf"
 SB_OWN_MARKER=".installed-by-sb"
 SB_BACKUP_DIR="${work_dir}/backup"
 
+# 非标准安装（源码编译到 /usr/local/nginx 等）时回退到 nginx 编译期 conf-path
+if [[ ! -r "$SB_NGINX_CONF" ]] && command_exists nginx; then
+    _sb_compiled_conf="$("$SB_NGINX_BIN" -V 2>&1 | sed -n 's/.*--conf-path=\([^ ]*\).*/\1/p' | head -n 1)"
+    if [[ -n "$_sb_compiled_conf" && -r "$_sb_compiled_conf" ]]; then
+        SB_NGINX_CONF="$_sb_compiled_conf"
+    fi
+    unset _sb_compiled_conf
+fi
+
 # C1 三态所有权：nx（Nginx-X 管理）/ sb（本脚本安装）/ other（系统或未知）
 sb_nginx_owner() {
     if [[ -d /opt/Nginx-X ]] || [[ -x /usr/local/bin/nx ]] || [[ -d /root/.config/nginxx ]] || command_exists nx; then
@@ -247,13 +256,14 @@ sb_port_listening() {
 }
 
 # 片段目录里是否已有 server 监听该端口（可排除自有片段）
+# 注意：listen 可能出现在单行紧凑 server 块中，不能锚定行首。
 sb_port_in_nginx() {
     local dir="$1" port="$2" skip="${3:-}" f
     [[ -n "$dir" && -d "$dir" ]] || return 1
     for f in "$dir"/*.conf; do
         [[ -f "$f" ]] || continue
         [[ -n "$skip" && "$f" == "$skip" ]] && continue
-        if grep -qE "^[[:space:]]*listen[[:space:]]+([^;]*:)?${port}[[:space:];]" "$f" 2>/dev/null; then
+        if grep -qE "(^|[;{[:space:]])listen[[:space:]]+([^;]*:)?${port}[[:space:];]" "$f" 2>/dev/null; then
             return 0
         fi
     done
@@ -283,7 +293,11 @@ sb_pick_free_port() {
 
 # C3 + C5 片段模板：标记头 + 独占端口
 sb_render_fragment() {
-    local port="$1" password="$2" dedicated="${3:-1}"
+    local port="$1" password="$2" dedicated="${3:-1}" listens
+    listens="    listen ${port};"
+    if sb_ipv6_available; then
+        listens="${listens}"$'\n'"    listen [::]:${port};"
+    fi
     cat <<EOF
 # managed_by=sing-box
 # listen_port=${port}
@@ -291,8 +305,7 @@ sb_render_fragment() {
 # sub_path=${password}
 # dedicated_port=${dedicated}
 server {
-    listen ${port};
-    listen [::]:${port};
+${listens}
     server_name _;
 
     add_header X-Frame-Options DENY;
@@ -318,11 +331,56 @@ server {
 EOF
 }
 
-# C7 生效验证所需：master 是否运行、error_log 位置、日志基线行数
+# C7 生效验证所需：从 nginx -T 的配置转储中取单值指令
+# 注意：-T 输出的是原始指令行，带行尾分号（"pid /run/nginx.pid;"），
+# 必须去掉分号、引号和级别后缀，否则得到的路径永远不可读。
+sb_nginx_conf_value() {
+    local key="$1" dump
+    [[ -n "$key" ]] || return 0
+    dump="$("$SB_NGINX_BIN" -T 2>/dev/null || true)"
+    [[ -n "$dump" ]] || return 0
+    printf '%s\n' "$dump" | awk -v key="$key" '
+        $1 == key {
+            line = $0
+            sub(/#.*/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/^[^[:space:]]+[[:space:]]*/, "", line)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            if (match(line, /^"[^"]*"/)) {
+                line = substr(line, 2, RLENGTH - 2)
+            } else {
+                sub(/[[:space:]].*$/, "", line)
+                sub(/;.*$/, "", line)
+            }
+            print line
+            exit
+        }'
+}
+
+sb_nginx_pid_file() {
+    local p
+    p="$(sb_nginx_conf_value pid)"
+    if [[ -n "$p" ]]; then
+        case "$p" in
+            /*) printf '%s\n' "$p"; return 0 ;;
+        esac
+        [[ -r "$p" ]] && { printf '%s\n' "$p"; return 0; }
+        [[ -r "/usr/local/nginx/$p" ]] && { printf '%s\n' "/usr/local/nginx/$p"; return 0; }
+    fi
+    for p in /run/nginx.pid /var/run/nginx.pid /run/nginx/nginx.pid /usr/local/nginx/logs/nginx.pid; do
+        [[ -r "$p" ]] && { printf '%s\n' "$p"; return 0; }
+    done
+    return 1
+}
+
+sb_ipv6_available() {
+    [[ -s /proc/net/if_inet6 ]]
+}
+
+# nginx 是否在运行：pid 文件可读 + 进程存活
 sb_nginx_master_running() {
     local pidf pid
-    pidf="$("$SB_NGINX_BIN" -T 2>/dev/null | awk '/^[[:space:]]*pid[[:space:]]/ { print $2; exit }')"
-    [[ -n "$pidf" ]] || pidf=/run/nginx.pid
+    pidf="$(sb_nginx_pid_file)" || return 1
     [[ -r "$pidf" ]] || return 1
     pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
     [[ -n "$pid" ]] || return 1
@@ -332,26 +390,34 @@ sb_nginx_master_running() {
 
 sb_nginx_error_log() {
     local p
-    p="$("$SB_NGINX_BIN" -T 2>/dev/null | awk '/^[[:space:]]*error_log[[:space:]]/ { print $2; exit }')"
-    if [[ -z "$p" ]]; then
-        printf '%s\n' /var/log/nginx/error.log
-    else
+    p="$(sb_nginx_conf_value error_log)"
+    case "$p" in
+        stderr|off|/dev/stderr) p="" ;;
+    esac
+    if [[ -n "$p" ]]; then
         case "$p" in
-            /*) printf '%s\n' "$p" ;;
-            *)  printf '%s\n' "/var/log/nginx/$p" ;;
+            /*) ;;
+            *) [[ -r "$p" ]] || p="/var/log/nginx/$p" ;;
         esac
+        printf '%s\n' "$p"
+        return 0
     fi
+    for p in /var/log/nginx/error.log /var/log/nginx/nginx-error.log /usr/local/nginx/logs/error.log; do
+        [[ -r "$p" ]] && { printf '%s\n' "$p"; return 0; }
+    done
+    printf '%s\n' /var/log/nginx/error.log
 }
 
 sb_nginx_log_lines() {
     local log
     log="$(sb_nginx_error_log)"
+    # 日志不可读时不输出基线：调用方据此跳过增量日志校验，
+    # 避免把"读不到日志"误当成"从第 1 行开始扫"而误判历史 bind 失败。
     if [[ -n "$log" && -r "$log" ]]; then
         wc -l < "$log" | tr -dc '0-9'
         printf '\n'
-    else
-        printf '0\n'
     fi
+    return 0
 }
 
 sb_nginx_reload() {
@@ -369,24 +435,25 @@ sb_nginx_reload() {
     "$SB_NGINX_BIN" >/dev/null 2>&1
 }
 
+# C7：reload 是异步信号，且 nginx -t 不校验 bind，必须复核端口监听与增量日志
 sb_nginx_verify() {
     local port="${1:-}" op="${2:-write}" log lines delay i
     sb_nginx_master_running || return 1
-    # reload 是异步信号：新端口的监听需要等待出现，不能立刻判定失败
     if [[ "$op" == "write" && -n "$port" ]]; then
         delay="0.1"
         sleep 0.1 2>/dev/null || delay="1"
-        for ((i = 0; i < 20; i++)); do
+        for ((i = 0; i < 50; i++)); do
             sb_port_listening "$port" && break
             sleep "$delay" 2>/dev/null || sleep 1
         done
         sb_port_listening "$port" || return 1
-    fi
-    log="$(sb_nginx_error_log)"
-    if [[ -n "$log" && -r "$log" ]]; then
-        lines="${SB_VERIFY_LOG_LINES:-0}"
-        if tail -n "+$((lines + 1))" "$log" 2>/dev/null | grep -qE 'bind\(\) to .* failed|Address already in use'; then
-            return 1
+        # 只认本次操作之后、且只针对本端口的 bind 失败：历史日志与其他端口不误伤
+        log="$(sb_nginx_error_log)"
+        lines="${SB_VERIFY_LOG_LINES:-}"
+        if [[ -n "$log" && -r "$log" && -n "$lines" ]]; then
+            if tail -n "+$((lines + 1))" "$log" 2>/dev/null | grep -qF ":$port failed"; then
+                return 1
+            fi
         fi
     fi
     return 0
@@ -464,11 +531,19 @@ sb_nginx_apply() {
     export SB_NGINX_BIN SB_NGINX_CONF
 
     if command_exists flock && flock --help 2>&1 | grep -q -- '--close'; then
-        local script
-        script="$(declare -f command_exists red yellow green sb_nginx_restore_fragment \
-            sb_nginx_reload sb_nginx_verify sb_port_listening sb_nginx_master_running \
-            sb_nginx_error_log sb_nginx_apply_locked)"
-        script="${script}"$'\n''sb_nginx_apply_locked'
+        # 导出全部 sb_* 辅助函数：手写清单漏掉新依赖时，子进程会
+        # command not found 并误触发回滚（真实环境踩过），这里改成枚举。
+        local script fn
+        script="$(declare -f command_exists red yellow green)"
+        while IFS= read -r fn; do
+            [[ -n "$fn" ]] || continue
+            script+=$'\n'"$(declare -f "$fn")"
+        done < <(compgen -A function sb_ || true)
+        script+=$'\n''sb_nginx_apply_locked'
+        if [[ "$script" != *sb_nginx_apply_locked* ]]; then
+            red "内部错误：无法导出锁内函数，已取消写入"
+            return 1
+        fi
         flock -x --close "$dir" bash -c "$script" || rc=$?
     elif command_exists flock; then
         local fd
@@ -1158,6 +1233,9 @@ add_nginx_conf() {
         return 1
     fi
 
+    # 片段先于 get_info 生效：确保被 alias 的订阅文件存在，避免短暂 404
+    [[ -f "${work_dir}/sub.txt" ]] || : > "${work_dir}/sub.txt"
+
     content="$(mktemp /tmp/sb-nginx-frag-XXXXXX)" || return 1
     if ! sb_render_fragment "$port" "$password_now" "$dedicated" > "$content"; then
         rm -f "$content"
@@ -1286,11 +1364,31 @@ uninstall_singbox() {
 }
 
 # 创建快捷指令
+# 创建快捷指令：优先固化本脚本副本，保证已打上的补丁在 `sb` 下真正生效；
+# 仅当从管道/临时 fd 运行时才回退到上游 URL（fork 场景这是常见的"改了没生效"陷阱）。
 create_shortcut() {
-    cat > "$work_dir/sb.sh" << 'EOF'
+    local self="" copied=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" && -r "${BASH_SOURCE[0]}" ]]; then
+        self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+    fi
+    case "$self" in
+        /dev/fd/*|/proc/*/fd/*|/dev/null) self="" ;;
+    esac
+    if [[ -n "$self" ]] && cp -f "$self" "$work_dir/sing-box.sh" 2>/dev/null; then
+        chmod 700 "$work_dir/sing-box.sh" 2>/dev/null || true
+        copied="$work_dir/sing-box.sh"
+    fi
+    if [[ -n "$copied" ]]; then
+        cat > "$work_dir/sb.sh" <<EOF
 #!/usr/bin/env bash
-bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-box/main/sing-box.sh) $1
+exec bash "$copied" "\$@"
 EOF
+    else
+        cat > "$work_dir/sb.sh" << 'EOF'
+#!/usr/bin/env bash
+bash <(curl -Ls https://raw.githubusercontent.com/eooce/sing-box/main/sing-box.sh) "$1"
+EOF
+    fi
     chmod +x "$work_dir/sb.sh"
     ln -sf "$work_dir/sb.sh" /usr/bin/sb
     [ -s /usr/bin/sb ] && green "\n快捷指令 sb 创建成功\n" || red "\n快捷指令创建失败\n"
@@ -1308,6 +1406,7 @@ auto_install() {
     check_singbox &>/dev/null
     if [ $? -eq 0 ]; then
         yellow "sing-box 已经安装，跳过安装流程。"
+        yellow "如需重新应用 nginx 订阅配置（升级/修复脚本后），请执行：sb -n（或菜单 7 → 2）"
         exit 0
     fi
 
@@ -3059,6 +3158,25 @@ case "$1" in
         sb_self_check
         exit $?
         ;;
+    -n | --reapply-nginx)
+        # 已安装机器升级/修复脚本后，重新应用订阅片段（幂等，可反复执行）
+        command_exists nginx || { red "nginx 未安装，无法应用订阅配置"; exit 1; }
+        local_reapply_frag="$(sb_sub_fragment 2>/dev/null || true)"
+        if [[ -z "$local_reapply_frag" ]]; then
+            red "无法从 ${SB_NGINX_CONF} 推导 server 片段目录"
+            exit 1
+        fi
+        nginx_port="$(sb_marker_get "$local_reapply_frag" listen_port)"
+        password="$(sb_marker_get "$local_reapply_frag" sub_path)"
+        add_nginx_conf || exit 1
+        green "订阅配置已重新应用（片段：$(sb_sub_fragment)）"
+        if [[ -f "${work_dir}/url.txt" ]]; then
+            check_nodes
+        else
+            yellow "未找到节点信息文件，可用 sb -c 查看订阅链接"
+        fi
+        exit 0
+        ;;
     -c | --check)
         check_nodes
         exit 0
@@ -3074,6 +3192,7 @@ case "$1" in
         echo ""
         green "  -i, --install     无交互安装sing-box"
         green "  -s, --self-check  只读自检（nginx 归属/片段目录/互斥方式/订阅端口）"
+        green "  -n, --reapply-nginx  重新应用 nginx 订阅配置（升级/修复后幂等执行）"
         green "  -c, --check       查看节点信息和订阅链接"
         green "  -r, --restart     重新获取argo临时隧道并更新到订阅"
         green "  -u, --uninstall   无交互卸载sing-box（保留 nginx 与网站配置)"
