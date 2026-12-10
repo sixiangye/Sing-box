@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 仿真 util-linux flock（Git Bash 无 flock）：
+#   flock --help            → 含 --close，走 sing-box 的 --close 分支
+#   flock -x --close DIR bash -c SCRIPT → 直接执行 SCRIPT
+#   flock -x FD             → 数字 fd 形式，直接成功（Nginx-X 事务用）
+set -u
+if [[ "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+Usage:
+ flock [options] <file>|<directory> <command> [<argument>...]
+ flock [options] <file>|<directory> -c <command>
+ flock [options] <fd>
+
+Options:
+ -o, --close           close file descriptor before running command
+ -x, --exclusive       get an exclusive lock
+EOF
+    exit 0
+fi
+while [[ $# -gt 0 && "$1" == -* ]]; do
+    shift
+done
+target="${1:-}"
+[[ -n "$target" ]] && shift
+if [[ "$target" =~ ^[0-9]+$ ]]; then
+    exit 0
+fi
+if [[ "${1:-}" == "-c" ]]; then
+    shift
+    [[ -n "${SBX_ROOT:-}" ]] && printf '%s\n' "child" > "$SBX_ROOT/flock.child"
+    exec /bin/bash -c "${1:-}"
+fi
+[[ -n "${SBX_ROOT:-}" ]] && printf '%s\n' "$*" > "$SBX_ROOT/flock.child"
+exec "$@"
