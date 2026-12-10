@@ -61,6 +61,20 @@ PORT=你的端口 bash <(curl -Ls https://raw.githubusercontent.com/sixiangye/si
 * 卸载默认**不卸载 nginx、不回滚 nginx.conf**；只有 nginx 由本脚本安装（`/etc/sing-box/.installed-by-sb`）且无 Nginx-X 时，才允许在确认后卸载。
 * 首装只刷新软件源索引，不执行全系统升级，避免改掉 Nginx-X 用 nginx.org 源安装的 nginx 版本。
 
+### 节点 IP 家族（IPv4 / IPv6）
+节点地址与订阅链接默认使用 **IPv4**（多数客户端与订阅转换器只有 IPv4）。策略按以下优先级决定：
+1. `/etc/sing-box/ip-family`（`ipv4`/`ipv6`，持久化，由切换功能写入）；
+2. 环境变量 `SB_IP_FAMILY=ipv4|ipv6`；
+3. 默认 `ipv4`。
+取地址规则（`get_realip`）：先按偏好家族取公网 IP；若该家族不可用**或出口是 WARP/代理**（`ipinfo.io/org` 命中 Cloudflare/UnReal/AEZA/Andrei），自动回退另一家族；仅当两族都取不到时才返回空并告警。IPv6 地址一律以 `[addr]` 方括号写入节点链接与订阅 URL。
+切换方式：
+```bash
+sb --node-ip ipv4     # 节点与订阅切到 IPv4（同时记录偏好，后续改端口/端口跳跃沿用）
+sb --node-ip ipv6     # 切到 IPv6（地址带方括号）
+```
+也可以在菜单 **6. 修改节点配置 → 7/8** 操作。切换会同时重建 `url.txt` 与 `sub.txt`，并把偏好写入 `/etc/sing-box/ip-family`，因此**不会出现“节点改了但订阅还是旧的/还是 IPv6”**。
+> 注意：`vmess://` 节点的地址取自 **CFIP 优选域名/IP**（菜单 6 修改），不随该开关变化；`vless/hysteria2/tuic/anytls/socks/ss` 会一起切换。
+
 ### 本地回归（无需真实 nginx）
 
 仓内自带端到端用例，用仿真 `nginx`/`ss`/`flock`/`systemctl` 执行**真实的共存层代码路径**（`test/fakebin` 只在测试时覆盖 PATH，不会改动系统）：
