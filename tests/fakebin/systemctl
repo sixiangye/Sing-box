@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# 仿真 systemctl：只记录动作，不做真实操作
+set -u
+ROOT="${SBX_ROOT:?SBX_ROOT 未设置}"
+echo "$*" >> "$ROOT/systemctl.log"
+case "${1:-}" in
+    start) exit 0 ;;
+    stop) exit 0 ;;
+    restart) exit 0 ;;
+    daemon-reload) exit 0 ;;
+    is-active) echo active; exit 0 ;;
+    *) exit 0 ;;
+esac
