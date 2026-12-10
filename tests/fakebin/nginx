@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# 仿真 nginx：完整复刻 `nginx -T` 的真实 dump 格式（含行尾分号、缩进指令），
+# 用来验证 sing-box.sh 的共存层在真实执行路径下的行为。
+set -u
+ROOT="${SBX_ROOT:?SBX_ROOT 未设置}"
+CONF="$ROOT/nginx.conf"
+mode="$(cat "$ROOT/mode" 2>/dev/null || true)"
+listening_file="$ROOT/listening"
+
+fragment_port() {
+    sed -n 's/^# listen_port=//p' "$ROOT"/conf.d/sing-box.conf 2>/dev/null | head -n 1
+}
+
+dump_all() {
+    echo "# configuration file $CONF:"
+    cat "$CONF"
+    local f
+    for f in "$ROOT"/conf.d/*.conf; do
+        [[ -f "$f" ]] || continue
+        echo "# configuration file $f:"
+        cat "$f"
+    done
+}
+
+case "${1:-}" in
+    -v)
+        echo "nginx version: nginx/1.24.2" >&2
+        exit 0
+        ;;
+    -V)
+        echo "nginx version: nginx/1.24.2" >&2
+        echo "built by gcc 12.2.0 (Debian 12.2.0-14)" >&2
+        echo "configure arguments: --prefix=/usr/share/nginx --conf-path=$CONF --pid-path=$ROOT/nginx.pid --error-log-path=$ROOT/error.log" >&2
+        exit 0
+        ;;
+    -t)
+        if [[ "$mode" == "t_fail" ]]; then
+            echo "nginx: [emerg] invalid parameter \"broken\" in $ROOT/conf.d/sing-box.conf:1" >&2
+            exit 1
+        fi
+        echo "nginx: the configuration file $CONF syntax is ok" >&2
+        echo "nginx: configuration file $CONF test is successful" >&2
+        exit 0
+        ;;
+    -T)
+        if [[ "$mode" == "t_fail" ]]; then
+            echo "nginx: [emerg] invalid configuration" >&2
+            exit 1
+        fi
+        dump_all
+        exit 0
+        ;;
+    -s)
+        case "${2:-}" in
+            reload)
+                n=0
+                [[ -f "$ROOT/reload.count" ]] && n="$(cat "$ROOT/reload.count")"
+                echo $((n + 1)) > "$ROOT/reload.count"
+                port="$(fragment_port)"
+                if [[ "$mode" == "bind_fail" && -n "$port" ]]; then
+                    printf 'bind() to 0.0.0.0:%s failed (98: Address already in use)\n' "$port" >> "$ROOT/error.log"
+                fi
+                [[ -n "$port" ]] && printf '%s\n' "$port" > "$listening_file"
+                exit 0
+                ;;
+            *)
+                exit 1
+                ;;
+        esac
+        ;;
+    "")
+        port="$(fragment_port)"
+        [[ -n "$port" ]] && printf '%s\n' "$port" > "$listening_file"
+        exit 0
+        ;;
+    *)
+        echo "fake nginx: unsupported args: $*" >&2
+        exit 1
+        ;;
+esac
