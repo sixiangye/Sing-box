@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# 仿真 curl：仅覆盖节点 IP 家族相关请求，便于确定性测试。
+# SBX_IPV4 / SBX_IPV6 为空字符串时模拟该家族不可用；SBX_ORG4 / SBX_ORG6 模拟 WARP 出口。
+set -u
+fam=""
+for a in "$@"; do
+    case "$a" in
+        -4) fam=4 ;;
+        -6) fam=6 ;;
+    esac
+done
+url=""
+for a in "$@"; do
+    case "$a" in
+        http*|ip.sb) url="$a" ;;
+    esac
+done
+case "$url" in
+    *ipinfo.io/org*)
+        if [[ "$fam" == "6" ]]; then
+            printf '%s' "${SBX_ORG6-AS64501 Example IPv6}"
+        else
+            printf '%s' "${SBX_ORG4-AS64500 Example IPv4}"
+        fi
+        exit 0
+        ;;
+    *ip.sb*)
+        if [[ "$fam" == "6" ]]; then
+            printf '%s\n' "${SBX_IPV6-2001:db8::42}"
+        else
+            printf '%s\n' "${SBX_IPV4-203.0.113.7}"
+        fi
+        exit 0
+        ;;
+esac
+exit 1
