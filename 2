@@ -1411,6 +1411,18 @@ case "$1" in
         auto_uninstall
         exit 0
         ;;
+    --node-ip)
+        sb_node_ip_rewrite "${2:-ipv4}"
+        exit $?
+        ;;
+    --ipv4)
+        sb_node_ip_rewrite ipv4
+        exit $?
+        ;;
+    --ipv6)
+        sb_node_ip_rewrite ipv6
+        exit $?
+        ;;
     -s | --self-check)
         sb_self_check
         exit $?
@@ -1449,6 +1461,7 @@ case "$1" in
         echo ""
         green "  -i, --install     无交互安装sing-box"
         green "  -s, --self-check  只读自检（nginx 归属/片段目录/互斥方式/订阅端口）"
+        green "  --node-ip <ipv4|ipv6>  切换节点IP并重建订阅（默认 ipv4）"
         green "  -n, --reapply-nginx  重新应用 nginx 订阅配置（升级/修复后幂等执行）"
         green "  -c, --check       查看节点信息和订阅链接"
         green "  -r, --restart     重新获取argo临时隧道并更新到订阅"
