@@ -589,6 +589,17 @@ sb_self_check() {
     fi
     owner="$(sb_nginx_owner)"
     printf '%-28s %s\n' '所有权' "$owner（$(sb_nginx_owner_label "$owner")）"
+    local sbc_pref sbc_ip sbc_family
+    sbc_pref="$(sb_ip_family)"
+    sbc_ip="$(get_realip 2>/dev/null)"
+    case "$sbc_ip" in
+        \[*\]) sbc_family="ipv6" ;;
+        "") sbc_family="未解析到" ;;
+        *) sbc_family="ipv4" ;;
+    esac
+    printf '%-28s %s\n' '节点IP' "${sbc_family}（${sbc_ip:-未解析到}）"
+    printf '%-28s %s\n' 'IP偏好' "$sbc_pref"
+    [[ -n "$sbc_ip" ]] || rc=1
     if dir="$(sb_nginx_server_dir)"; then
         printf '%-28s %s\n' 'server 片段目录' "$dir"
     else
@@ -723,23 +734,132 @@ manage_packages() {
 }
 
 # 获取ip
-get_realip() {
-    ip=$(curl -4 -sm 2 ip.sb)
-    ipv6() { curl -6 -sm 2 ip.sb; }
-    if [ -z "$ip" ]; then
-        echo "[$(ipv6)]"
-    else 
-        if curl -4 -sm 2 http://ipinfo.io/org | grep -qE 'Cloudflare|UnReal|AEZA|Andrei'; then
-            echo "[$(ipv6)]"
-        else
-            if grep -qE '^\s*precedence\s+::ffff:0:0/96\s+100' "/etc/gai.conf" 2>/dev/null; then
-                echo "$ip"
-            else
-                v6=$(ipv6)
-                [ -n "$v6" ] && echo "[$v6]" || echo "$ip"
-            fi
-        fi
+# 节点 IP 家族偏好：持久化在 /etc/sing-box/ip-family，默认 ipv4。
+# 原因：多数客户端与订阅转换器只有 IPv4；除非显式选择 IPv6 或 IPv4 不可用，默认不生成 IPv6 节点。
+sb_ip_family() {
+    local f
+    f="$(cat "${work_dir}/ip-family" 2>/dev/null | tr -d '[:space:]')"
+    case "$f" in
+        ipv4|ipv6) printf '%s\n' "$f"; return 0 ;;
+    esac
+    case "${SB_IP_FAMILY:-}" in
+        ipv4|ipv6) printf '%s\n' "$SB_IP_FAMILY"; return 0 ;;
+    esac
+    printf 'ipv4\n'
+}
+
+sb_set_ip_family() {
+    case "${1:-}" in
+        ipv4|ipv6) ;;
+        *) return 1 ;;
+    esac
+    mkdir -p "$work_dir" 2>/dev/null || true
+    printf '%s\n' "$1" > "${work_dir}/ip-family"
+}
+
+# WARP / 代理出口 IP 不能作为直连节点地址（按家族查询出口组织）
+sb_ip_is_warp() {
+    local fam="$1" org
+    org="$(curl -"$fam" -sm 2 http://ipinfo.io/org 2>/dev/null)"
+    [[ -n "$org" ]] || return 1
+    grep -qE 'Cloudflare|UnReal|AEZA|Andrei' <<< "$org"
+}
+
+sb_emit_ip() {
+    if [[ "$2" == "6" ]]; then
+        printf '[%s]\n' "$1"
+    else
+        printf '%s\n' "$1"
     fi
+}
+
+sb_fetch_ip() {
+    curl -"$1" -sm "$2" ip.sb 2>/dev/null
+}
+
+# 按偏好取公网 IP：偏好家族优先 → 另一家族 → 兜底（即便疑似 WARP，避免生成空地址）
+# 注意：告警必须写 stderr，本函数输出会被 $(...) 捕获成节点地址。
+get_realip() {
+    local pref first second v shown
+    pref="$(sb_ip_family)"
+    if [[ "$pref" == "ipv6" ]]; then first=6; second=4; else first=4; second=6; fi
+    v="$(sb_fetch_ip "$first" 2)"
+    if [[ -n "$v" ]] && ! sb_ip_is_warp "$first"; then
+        sb_emit_ip "$v" "$first"
+        return 0
+    fi
+    v="$(sb_fetch_ip "$second" 3)"
+    if [[ -n "$v" ]] && ! sb_ip_is_warp "$second"; then
+        sb_emit_ip "$v" "$second"
+        return 0
+    fi
+    v="$(sb_fetch_ip "$first" 2)"
+    if [[ -n "$v" ]]; then
+        if [[ "$first" == 6 ]]; then shown="[$v]"; else shown="$v"; fi
+        printf '[警告] 未取得可用公网 IP，回退使用 %s（疑似 WARP/代理，节点可能无法直连）\n' "$shown" >&2
+        printf '%s\n' "$shown"
+        return 0
+    fi
+    v="$(sb_fetch_ip "$second" 3)"
+    if [[ -n "$v" ]]; then sb_emit_ip "$v" "$second"; return 0; fi
+    return 1
+}
+
+# 切换节点 IP 家族（菜单 7/8 与 --node-ip 共用）：
+# 改链接 → 重建订阅 → 记录偏好，保证后续 check_nodes/改端口/端口跳跃沿用同一家族。
+sb_node_ip_rewrite() {
+    local fam="$1" new_ip
+    case "$fam" in
+        ipv4|ipv6) ;;
+        *) red "\n不支持的类型: ${fam:-<空>}\n"; return 1 ;;
+    esac
+    [ -f "$client_dir" ] || {
+        red "\n错误: $client_dir 不存在\n"
+        return 1
+    }
+    if [[ "$fam" == "ipv4" ]]; then
+        new_ip="$(curl -4 -sm 2 ip.sb 2>/dev/null)"
+        if ! printf '%s' "$new_ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+            red "\n错误: 获取 IPv4 失败: ${new_ip:-<空>}\n"
+            return 1
+        fi
+        if sb_ip_is_warp 4; then
+            red "\n当前服务器的ipv4: $new_ip 为warp ip,无法作为直连节点使用\n"
+            return 1
+        fi
+        if ! grep -Eq '^(vless|hysteria2|tuic|anytls|socks|ss)://[^@]+@\[[0-9a-fA-F:]+\]' "$client_dir"; then
+            sb_set_ip_family ipv4 || true
+            yellow "\n当前已是ipv4, 无需切换（已记录节点IP偏好为 ipv4）\n"
+            return 0
+        fi
+        sed -i -E "/^(vless|hysteria2|tuic|anytls|socks|ss):\/\// s#@\[[0-9a-fA-F:]+\]#@${new_ip}#g" "$client_dir" || return 1
+        sb_set_ip_family ipv4 || true
+        base64 -w 0 "$client_dir" > "${work_dir}/sub.txt" 2>/dev/null || base64 "$client_dir" | tr -d '\n' > "${work_dir}/sub.txt"
+        if grep -Eq '@\[[0-9a-fA-F:]+\]' "$client_dir"; then
+            yellow "\n警告：仍有节点链接包含 IPv6 地址，请检查：grep -n '@\\[' $client_dir\n"
+        fi
+        green "\n已将节点IP切换为 IPv4: ${new_ip}，订阅已重建\n"
+    else
+        new_ip="$(curl -6 -sm 3 ip.sb 2>/dev/null)"
+        if ! printf '%s' "$new_ip" | grep -Eq '^[0-9a-fA-F:]+$'; then
+            red "\n当前服务器没有可用的ipv6\n"
+            return 1
+        fi
+        if sb_ip_is_warp 6; then
+            red "\n当前服务器的ipv6 $new_ip 为warp ip,无法作为直连节点使用\n"
+            return 1
+        fi
+        if ! grep -Eq '^(vless|hysteria2|tuic|anytls|socks|ss)://[^@]+@([0-9]{1,3}\.){3}[0-9]{1,3}' "$client_dir"; then
+            sb_set_ip_family ipv6 || true
+            yellow "\n当前已是ipv6, 无需切换（已记录节点IP偏好为 ipv6）\n"
+            return 0
+        fi
+        sed -i -E "/^(vless|hysteria2|tuic|anytls|socks|ss):\/\// s#@(([0-9]{1,3}\.){3}[0-9]{1,3})#@[${new_ip}]#g" "$client_dir" || return 1
+        sb_set_ip_family ipv6 || true
+        base64 -w 0 "$client_dir" > "${work_dir}/sub.txt" 2>/dev/null || base64 "$client_dir" | tr -d '\n' > "${work_dir}/sub.txt"
+        green "\n已将节点IP切换为 IPv6: [${new_ip}]，订阅已重建\n"
+    fi
+    return 0
 }
 
 # 处理防火墙
@@ -1105,6 +1225,9 @@ EOF
 get_info() {
     yellow "\nip检测中,请稍等...\n"
     server_ip=$(get_realip)
+    if [ -z "$server_ip" ]; then
+        red "\n未能获取公网 IP，节点链接可能不可用；请检查网络或执行 sb --node-ip 指定\n"
+    fi
     clear
     isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' | \
         awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' | \
@@ -1155,7 +1278,7 @@ EOF
     base64 -w0 ${work_dir}/url.txt > ${work_dir}/sub.txt
     chmod 644 ${work_dir}/sub.txt
     yellow "\n温馨提醒:"
-    yellow "如果节点里的ip是ipv6的，可在 修改节点配置 菜单切换ipv4后重新订阅节点\n"
+    yellow "节点IP默认使用 IPv4；如需 IPv6，可在 修改节点配置 菜单切换，或执行 sb --node-ip ipv6\n"
     red "如果hysteria2或tuic不通，请尝试将节点里的 "跳过证书验证" 设置为 "true" 或切换内核\n"
     green "V2rayN,Shadowrocket,Nekobox,Loon,Karing,Sterisand订阅链接：${purple}http://${server_ip}:${nginx_port}/${password}${re}\n"
     $work_dir/qrencode "http://${server_ip}:${nginx_port}/${password}"
@@ -1487,6 +1610,7 @@ change_config() {
     clear; echo ""
     green "=== 修改节点配置 ===\n"
     green "sing-box当前状态: $singbox_status\n"
+    green "当前节点IP偏好: ${purple}$(sb_ip_family)${re}\n"
     green "1. 修改端口"
     skyblue "------------"
     green "2. 修改UUID"
@@ -1688,54 +1812,12 @@ IEOF
             green "\n端口跳跃已删除\n"
             ;;
         6) change_cfip ;;
-        7)  
-            local new_ipv4
-            [ -f "$client_dir" ] || {
-                red "\n错误: $client_dir 不存在\n"
-                return 1
-            }
-            new_ipv4=$(curl -4 -sm 2 ip.sb)
-            if ! printf '%s' "$new_ipv4" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
-                red "\n错误: 获取 IPv4 失败: $new_ipv4\n"
-                return 1
-            fi
-            if curl -4 -sm 2 http://ipinfo.io/org | grep -qE 'Cloudflare|UnReal|AEZA|Andrei'; then
-                red "\n当前服务器的ipv4: $new_ipv4 为warp ip,无法作为直连节点使用\n"
-                return 1
-            fi
-            if grep -Eq '^(vless|hysteria2|tuic|anytls|socks|ss)://[^@]+@\[[0-9a-fA-F:]+\]' "$client_dir"; then
-                sed -i -E "/^(vless|hysteria2|tuic|anytls|socks|ss):\/\// s#@\[[0-9a-fA-F:]+\]#@${new_ipv4}#g" "$client_dir"
-                green "\n已将 IPv6 修改为 IPv4: $new_ipv4 可复制以下节点或更新订阅\n"
-                check_nodes
-            else
-                yellow "\n当前已是ipv4, 无需切换\n" && return 0
-            fi
-            base64 -w 0 "$client_dir" > "${work_dir}/sub.txt" 2>/dev/null || base64 "$client_dir" | tr -d '\n' > "${work_dir}/sub.txt"
-           ;;
-        8) 
-            local new_ipv6
-            [ -f "$client_dir" ] || {
-                red "\n错误: $client_dir 不存在\n"
-                return 1
-            }
-            new_ipv6=$(curl -6 -sm 3 ip.sb)
-            if ! printf '%s' "$new_ipv6" | grep -Eq '^[0-9a-fA-F:]+$'; then
-                red "\n当前服务器没有可用的ipv6\n"
-                return 1
-            fi
-            if curl -6 -sm 2 http://ipinfo.io/org | grep -qE 'Cloudflare|UnReal|AEZA|Andrei'; then
-                red "\n当前服务器的ipv6 $new_ipv6 为warp ip,无法作为直连节点使用\n"
-                return 1
-            fi
-            if grep -Eq '^(vless|hysteria2|tuic|anytls|socks|ss)://[^@]+@([0-9]{1,3}\.){3}[0-9]{1,3}' "$client_dir"; then
-                sed -i -E "/^(vless|hysteria2|tuic|anytls|socks|ss):\/\// s#@(([0-9]{1,3}\.){3}[0-9]{1,3})#@[${new_ipv6}]#g" "$client_dir"
-                green "\n已将 IPv4 修改为 IPv6: [${new_ipv6}] 可复制以下节点或更新订阅\n"
-                check_nodes
-            else
-                yellow "\n当前已是ipv6, 无需切换\n" && return 0
-            fi
-            base64 -w 0 "$client_dir" > "${work_dir}/sub.txt" 2>/dev/null || base64 "$client_dir" | tr -d '\n' > "${work_dir}/sub.txt"
-           ;;
+        7)
+            sb_node_ip_rewrite ipv4 && check_nodes
+            ;;
+        8)
+            sb_node_ip_rewrite ipv6 && check_nodes
+            ;;
         9) set_jetpac_esim ;;
         0) menu ;;
         *) red "无效的选项！\n" ;;
