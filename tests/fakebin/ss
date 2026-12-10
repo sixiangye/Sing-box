@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# 仿真 ss -lnt：端口监听状态由 fake nginx -s reload 写入 $SBX_ROOT/listening
+set -u
+ROOT="${SBX_ROOT:?SBX_ROOT 未设置}"
+echo "State  Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process"
+port="$(cat "$ROOT/listening" 2>/dev/null || true)"
+if [[ -n "$port" ]]; then
+    echo "LISTEN 0       511     0.0.0.0:$port       0.0.0.0:*"
+    echo "LISTEN 0       511     [::]:$port          [::]:*"
+fi
+exit 0
